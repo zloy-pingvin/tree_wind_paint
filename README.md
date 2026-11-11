@@ -105,6 +105,9 @@ The UV tools paint **R**, **G**, **B** or **A**. Painting **A** through UVs give
 
 Press **Brush** and drag over a card in the UV Editor. Every corner under the circle takes the brush value, on every copy of that card. **Brush Radius** and **Hardness** set its size and falloff; **[** and **]** resize it while you paint. The channel, the values and the blend mode can be changed while the brush is on. Press **Brush** again, **Esc** or right-click to finish. Each stroke is one undo step.
 
+
+https://github.com/user-attachments/assets/e6158812-1806-483b-bcd1-dc8bb8180cf0
+
 ### See what you paint
 
 Blender draws all copies of a card on top of each other and never shows their colours. Turn on **Color Preview** to see the faces the UV tools work on drawn once, filled with the channel you are painting as greyscale. Lower its opacity to see the texture through it. It also works in Object Mode and Vertex Paint, where the UV Editor is otherwise empty.
