@@ -168,19 +168,83 @@ ru_RU = {
     ("*", "In Vertex Paint, X and Ctrl+X are Blender's own keys"):
         "В Vertex Paint X и Ctrl+X — собственные клавиши Blender",
     ("*", "Notes"): "Заметки",
-    ("*", "Remove the Wind Preview modifier before export"):
-        "Перед экспортом убери модификатор предпросмотра ветра",
+    ("*", "The wind preview moves the tree only while the timeline plays"):
+        "Предпросмотр ветра двигает дерево, только пока играет таймлайн",
+    ("*", "Alembic and USD export as rendered: turn off Wind on this tree for them"):
+        "Alembic и USD экспортируют как в рендере: для них выключи «Ветер на этом дереве»",
+    (_OP, "Wind on This Tree"): "Ветер на этом дереве",
+    (_OP, "Wind on this tree"): "Ветер на этом дереве",
+    ("*", "Whether this tree moves with the wind while the timeline plays, and in renders"):
+        "Двигается ли это дерево от ветра, пока играет таймлайн, и в рендере",
     ("*", "Wind Preview"): "Предпросмотр ветра",
     (_OP, "Wind Preview"): "Предпросмотр ветра",
-    (_OP, "Remove Preview"): "Убрать предпросмотр",
-    ("*", "Play the tree's wind in the viewport as UNIGINE moves it, from its wind "
-          "colours. A click outside the preview window stops it"):
-        "Проиграть ветер дерева во вьюпорте так, как его двигает UNIGINE, по цветам ветра. "
-        "Клик вне окна предпросмотра его останавливает",
+    ("*", "Play the tree's wind in the viewport as UNIGINE moves it, from its wind colours; "
+          "press again to stop. The tree moves only while the timeline plays, so exports "
+          "always get it at rest"):
+        "Проиграть ветер дерева во вьюпорте так, как его двигает UNIGINE, по цветам ветра; "
+        "повторное нажатие — стоп. Дерево движется только во время воспроизведения, поэтому "
+        "при экспорте оно всегда в покое",
     ("*", "UNIGINE mesh_base formula"): "Формула UNIGINE mesh_base",
-    ("*", "Click outside its window to stop"): "Клик вне его окна — стоп",
-    ("*", "Click outside this window to stop"): "Клик вне этого окна — стоп",
+    ("*", "The tree moves only while playing"): "Дерево движется только при воспроизведении",
+    (_OP, "Play Wind"): "Играть ветер",
+    (_OP, "Stop"): "Стоп",
     ("*", "Stop"): "Стоп",
+    (_OP, "Remove Wind Preview"): "Убрать предпросмотр ветра",
+    ("*", "Take the wind preview modifier off this tree (its values are kept)"):
+        "Снять модификатор предпросмотра ветра с дерева (значения сохраняются)",
+    ("*", "Wind on this tree"): "Ветер на этом дереве",
+    ("*", "No short repeat at these speeds"): "При этих скоростях короткого повтора нет",
+    ("*", "Repeats every {:.2f} s ({:d} frames)"): "Повтор каждые {:.2f} с ({:d} кадров)",
+    (_OP, "Loop Frame Range"): "Диапазон кадров на повтор",
+    ("*", "Set the scene's frame range to one full repeat of the wind, so playback and renders "
+          "loop"):
+        "Выставить диапазон кадров сцены ровно на один повтор ветра, чтобы воспроизведение и "
+        "рендер зацикливались",
+    ("*", "Frames {:d}-{:d}: the wind repeats every {:.2f} s"):
+        "Кадры {:d}–{:d}: ветер повторяется каждые {:.2f} с",
+    ("*", "At rest when stopped: safe to export"): "В покое при остановке: можно экспортировать",
+    ("*", "Invert"): "Инвертировать",
+    ("*", "Turn the result over: black becomes white (after the levels)"):
+        "Перевернуть результат: чёрное станет белым (после уровней)",
+    ("*", "Leaf AO"): "AO листьев",
+    ("*", "What the leaves get in the alpha channel"): "Что листья получают в альфа-канал",
+    ("*", "Baked AO"): "Запечённый AO",
+    ("*", "The baked ambient occlusion, as on the bark"): "Запечённое затенение, как на коре",
+    ("*", "Alpha 1: no shading on leaves"): "Альфа 1: без затенения листьев",
+    ("*", "From Red"): "Из красного",
+    ("*", "The leaf's red channel (flutter: 0 at the stem, 1 at the tip), so the leaf is darker "
+          "toward the branch"):
+        "Красный канал листа (трепет: 0 у черешка, 1 на кончике), так что лист темнее к ветке",
+    (_OP, "Pick Channel"): "Выбрать канал",
+    ("*", "Show and paint only this channel. Shift: add it to the channels already on (or take "
+          "it off)"):
+        "Показывать и красить только этот канал. Shift: добавить к уже включённым (или убрать)",
+    ("*", "All channels: R G B A"): "Все каналы: R G B A",
+    (_OP, "All"): "Все",
+    (_OP, "UV Brush"): "UV-кисть",
+    (_OP, "Brush"): "Кисть",
+    ("*", "UV Brush"): "UV-кисть",
+    ("*", "Paint the channel with the mouse in the UV editor: every copy of the card under the "
+          "brush is painted too. [ ] resize, Esc or right click: done"):
+        "Красить канал мышью в UV-редакторе: все копии карточки под кистью красятся тоже. "
+        "[ ] — размер, Esc или правый клик — готово",
+    ("*", "Brush Radius"): "Радиус кисти",
+    ("*", "Radius of the UV brush on the screen ([ and ] while painting)"):
+        "Радиус UV-кисти на экране ([ и ] во время рисования)",
+    ("*", "Hardness"): "Жёсткость",
+    ("*", "Share of the brush radius painted at full strength; it fades out beyond"):
+        "Доля радиуса кисти с полной силой; дальше к краю ослабевает",
+    ("*", "Color Preview"): "Превью цвета",
+    ("*", "Show in the UV editor the faces the UV tools paint, filled with the picked channel as "
+          "a grey. Copies of a card that lie on top of each other are drawn once"):
+        "Показать в UV-редакторе грани, которые красят UV-инструменты, залитые выбранным каналом "
+        "в сером. Копии карточки, лежащие друг на друге, рисуются один раз",
+    ("*", "Opacity of the color preview: lower it to see the texture through"):
+        "Непрозрачность превью цвета: уменьши, чтобы видеть текстуру сквозь него",
+    ("*", "UV Brush: drag to paint · [ ] size · Esc / right click: done"):
+        "UV-кисть: тяни, чтобы красить · [ ] — размер · Esc / правый клик — готово",
+    ("*", "The edit mesh does not match the mesh: leave Edit Mode and back"):
+        "Меш в режиме редактирования не совпадает с мешем: выйди из Edit Mode и вернись",
     ("*", "Wind"): "Ветер",
     ("*", "The AO bake uses Cycles; other objects are hidden while it bakes"):
         "AO запекается через Cycles; остальные объекты на это время скрываются",
@@ -237,6 +301,10 @@ ru_RU = {
     ("*", "Copy the red channel"): "Копировать красный канал",
     ("*", "Copy the green channel"): "Копировать зелёный канал",
     ("*", "Copy the blue channel"): "Копировать синий канал",
+    ("*", "Copy the alpha channel"): "Копировать альфа-канал",
+    ("*", "Ambient occlusion"): "Затенение (AO)",
+    ("*", "Ambient occlusion: every copy of a card gets the same value"):
+        "Затенение (AO): все копии карточки получают одно значение",
     ("*", "Leaf flutter"): "Дрожание листьев",
     ("*", "Branch bend"): "Изгиб веток",
     ("*", "Curve"): "Кривая",

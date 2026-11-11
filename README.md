@@ -54,9 +54,9 @@ You’ll also find a **Tree Wind** panel in the UV Editor sidebar. Cycles is nee
 
 1. Select your tree mesh.
 2. Check the material roles. Start with **Auto**, or set **Bark** and **Leaves** yourself.
-3. Choose the **R G B A** channels to paint. Turn off **A** if you don’t need AO.
+3. Choose the **R G B A** channels to paint. Click a channel to work with it alone, **Shift + click** to add or remove one, **All** to turn on all four. Turn off **A** if you don’t need AO.
 4. Press **Auto Paint**.
-5. Open **Wind Preview** and press **Wind Preview** to check the tree in motion.
+5. Open **Wind Preview** and press **Play Wind** to check the tree in motion.
 
 Use **Show Branches** to see how the tree was split into branches. If something looks wrong, check the material roles first. **Bare Branches** keeps dead or leafless wood rigid; **Skip** leaves faces unpainted. The **Tree Structure** settings let you adjust where the trunk splits into limbs.
 
@@ -80,7 +80,7 @@ To use them, choose **R**, **G**, **B** or **A** in **Manual Paint by Channel**,
 
 Use **Replace**, **Add** or **Multiply** to mix the gradient with existing paint. Face and vertex selection masks narrow the affected area further; hidden elements are left alone. **X** swaps the values, **Ctrl + X** fills, and **Esc / right-click** cancels the gradient.
 
-**Apply** writes the greyscale edits back into the original channel. **Cancel** discards them. You can use normal Vertex Paint brushes, **Levels** and **Randomize Parts** on the same channel too.
+**Apply** writes the greyscale edits back into the original channel. **Cancel** discards them. You can use normal Vertex Paint brushes, **Levels** (with **Invert** to flip a gradient) and **Randomize Parts** on the same channel too.
 
 ## Painting through UVs
 
@@ -99,9 +99,19 @@ Use **Replace**, **Add** or **Multiply** to mix the gradient with existing paint
 
 **Card Under Cursor** keeps the operation within the picked material. In Vertex Paint, selection masks also limit the result. **X** swaps the two values and **Ctrl + X** fills.
 
+The UV tools paint **R**, **G**, **B** or **A**. Painting **A** through UVs gives every copy of a card the same AO, so use it for hand-made leaf shading rather than over a baked result.
+
+### Paint with the UV brush
+
+Press **Brush** and drag over a card in the UV Editor. Every corner under the circle takes the brush value, on every copy of that card. **Brush Radius** and **Hardness** set its size and falloff; **[** and **]** resize it while you paint. The channel, the values and the blend mode can be changed while the brush is on. Press **Brush** again, **Esc** or right-click to finish. Each stroke is one undo step.
+
+### See what you paint
+
+Blender draws all copies of a card on top of each other and never shows their colours. Turn on **Color Preview** to see the faces the UV tools work on drawn once, filled with the channel you are painting as greyscale. Lower its opacity to see the texture through it. It also works in Object Mode and Vertex Paint, where the UV Editor is otherwise empty.
+
 ### Copy a painted leaf to its copies
 
-Paint one leaf, then select its faces in **Edit Mode**, or in **Vertex Paint** with face selection masking on. Choose the RGB channels under **Paint by UV** and press **Copy to Same UV**.
+Paint one leaf, then select its faces in **Edit Mode**, or in **Vertex Paint** with face selection masking on. Choose the channels under **Paint by UV** and press **Copy to Same UV**.
 
 Colours are copied to matching UV corners **within the same material**. While a channel is isolated, both UV tools edit that same greyscale copy, so **Apply** and **Cancel** still work on the whole edit.
 
@@ -110,9 +120,9 @@ Colours are copied to matching UV corners **within the same material**. While a 
 **See how your paint behaves while the tree moves.** Use the preview to check branch bending, leaf flutter and the joints between them before exporting.
 
 1. Paint the tree, then open **Wind Preview** in the **Tree Wind** sidebar panel.
-2. Press **Wind Preview**. A settings window opens and the timeline starts playing if it was stopped.
-3. Adjust the wind and watch the result. If a joint pulls apart, check that the connected parts have matching colours there.
-4. Press **Stop** or click outside the settings window to end the preview. Your settings are remembered on the object for next time.
+2. Press **Play Wind**. The timeline starts playing and the tree moves.
+3. Adjust the wind in the panel and watch the result. If a joint pulls apart, check that the connected parts have matching colours there.
+4. Press **Stop**. The tree returns to rest; your settings stay on it.
 
 | Settings | What they control |
 | :--- | :--- |
@@ -123,7 +133,9 @@ Colours are copied to matching UV corners **within the same material**. While a 
 
 The preview follows UNIGINE's `mesh_base` formula with leaves set to *geometry vertex color based*. The parameter names and slider scaling follow that material, so you can enter its animation settings directly. Calculations use the mesh's local coordinates; object rotation and scale can make the result differ from the engine. Other wind shaders may interpret the colours differently.
 
-The preview uses a temporary Geometry Nodes modifier and is suspended during AO baking. Stopping it removes the modifier. If it started timeline playback, it also stops playback and restores the starting frame; an already playing timeline keeps running.
+The preview is a Geometry Nodes modifier (`TWP_WindPreview`) that stays on the tree. It moves the tree only while the timeline plays, and it is at rest while you paint a channel, in Edit Mode and paint modes, and during the AO bake. **Wind on this tree** turns it off for one tree; the **✕** button removes the modifier and keeps its settings for next time.
+
+The panel shows after how long the motion repeats at the current speeds. **Loop Frame Range** sets the scene’s frame range to one full repeat, for a looping playback or render.
 
 ## Wind channels
 
@@ -134,7 +146,7 @@ The preview uses a temporary Geometry Nodes modifier and is suspended during AO 
 | **R** | Leaf flutter | 0 at the leaf’s stem, increasing towards its tip. Matching UV corners within the same material get matching values. |
 | **G** | Phase / time offset | One value per branch, shared by its twigs and leaves. |
 | **B** | Branch bend | 0 on the trunk, increasing towards the tips. Child branches continue from their parent’s value at the joint. |
-| **A** | Ambient occlusion | Optional Cycles bake, with extra darkening near the ground controlled by **Ground Gradient**. |
+| **A** | Ambient occlusion | Optional Cycles bake, with extra darkening near the ground controlled by **Ground Gradient**. **Leaf AO** in the settings chooses what leaves get: the baked AO, none, or their red channel, which darkens each leaf towards the branch. |
 
 The trunk stays at **B = 0** in this add-on because trunk sway is handled separately by the shader, usually by height. Engine conventions differ: the CRYENGINE and Lumberyard articles below describe an inverted blue bend channel. Check your shader’s expected values before exporting.
 
@@ -151,7 +163,7 @@ The SpeedTree article covers its Lumberyard workflow; it does not describe every
 ## Before exporting
 
 1. Apply the channel edits you want to keep.
-2. Stop **Wind Preview**. If **Remove Preview** is shown in the panel, press it; check that the `TWP_WindPreview` modifier is gone.
+2. Stop the wind preview. FBX and glTF take the tree as the viewport shows it, so a stopped timeline exports it at rest. Alembic and USD export modifiers as rendered: turn off **Wind on this tree** or remove the preview with **✕** before exporting to them.
 3. Switch to **Object Mode** and press **Show Wind Colors** to restore the wind colour display.
 4. Remove any remaining `TWP_*` helper attributes and check that your exporter includes the wind colours.
 

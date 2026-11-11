@@ -101,7 +101,14 @@ class TREEWIND_PT_main(bpy.types.Panel):
         col = layout.column()
         col.label(text=iface_("Attribute: ") + (attr.name if attr else iface_("WindColor (new)")),
                   icon='GROUP_VCOL', translate=False)
-        channel_toggles(col, s, ("paint_r", "paint_g", "paint_b", "paint_a"), "RGBA")
+        # a click shows that channel alone, Shift+click adds it, All turns every one on
+        row = col.grid_flow(row_major=True, columns=5, even_columns=True, align=True)
+        for ch, name in zip("RGBA", ("paint_r", "paint_g", "paint_b", "paint_a")):
+            op = row.operator("tree_wind.pick_channels", text="", icon=ICON[ch],
+                              depress=getattr(s, name))
+            op.channel = ch
+        row.operator("tree_wind.pick_channels", text="All",
+                     depress=s.paint_r and s.paint_g and s.paint_b and s.paint_a).channel = 'ALL'
         if ob.mode != 'OBJECT':
             # the preview writes mesh data, which only object mode allows safely
             note = col.row()
@@ -142,7 +149,7 @@ class TREEWIND_PT_settings(bpy.types.Panel):
         channel_prop(col, s, "rigid_leafless", 'B')
         channel_prop(col, s, "ao_distance", 'A')
         channel_prop(col, s, "ground_height", 'A')
-        channel_prop(col, s, "ao_on_leaves", 'A')
+        channel_prop(col, s, "leaf_ao", 'A')
 
 
 class TREEWIND_PT_structure(bpy.types.Panel):
@@ -182,15 +189,49 @@ class TREEWIND_PT_wind_preview(bpy.types.Panel):
         layout = self.layout
         ob = _mesh(context)
         mod = wind_preview.modifier(ob)
-        row = layout.row()
+        playing = context.screen is not None and context.screen.is_animation_playing
+        row = layout.row(align=True)
         row.scale_y = 1.3
-        # a modifier left from an older version or a script: the button takes it off
-        row.operator("tree_wind.wind_preview", text="Remove Preview" if mod else "Wind Preview",
-                     icon='CANCEL' if mod else 'PLAY')
-        hint = layout.column(align=True)
-        hint.active = False
-        hint.label(text="UNIGINE mesh_base formula")
-        hint.label(text="Click outside its window to stop")
+        row.operator("tree_wind.wind_preview", text="Stop" if playing else "Play Wind",
+                     icon='PAUSE' if playing else 'PLAY', depress=playing and mod is not None)
+        if mod is not None:
+            row.operator("tree_wind.wind_preview_remove", text="", icon='X')
+        if not wind_preview.usable(mod):
+            hint = layout.column(align=True)
+            hint.active = False
+            hint.label(text="UNIGINE mesh_base formula")
+            hint.label(text="The tree moves only while playing")
+            return
+        # an operator, not the modifier's own switch: it puts the tree at rest at once
+        row = layout.row()
+        row.alignment = 'LEFT'
+        row.operator("tree_wind.wind_toggle", text="Wind on this tree", emboss=False,
+                     icon='CHECKBOX_HLT' if mod.show_render else 'CHECKBOX_DEHLT')
+        col = layout.column(align=True)
+        col.use_property_split = True
+        col.use_property_decorate = False
+        col.active = mod.show_render
+        # named as in the UNIGINE material editor (English there), so values carry over
+        groups = (("Stem Offset", "Stem Radius", "Stem Speed", "Stem Noise"),
+                  ("Branch Offset", "Branch Speed"),
+                  ("Leaves Offset", "Leaves Speed", "Leaves Noise"))
+        for group in groups:
+            for name in group:
+                wind_preview.draw_input(col, mod, name, text=name, translate=False)
+            col.separator()
+        wind_preview.draw_input(col, mod, "Wind", text="Wind")
+        seconds = wind_preview.loop_seconds(mod)
+        box = layout.box()
+        if seconds is None:
+            box.label(text="No short repeat at these speeds", icon='INFO')
+        else:
+            fps = context.scene.render.fps / context.scene.render.fps_base
+            box.label(text=iface_("Repeats every {:.2f} s ({:d} frames)").format(
+                seconds, round(seconds * fps)), icon='FILE_REFRESH', translate=False)
+            box.operator("tree_wind.wind_loop_range", icon='PREVIEW_RANGE')
+        note = layout.row()
+        note.active = False
+        note.label(text="At rest when stopped: safe to export", icon='EXPORT')
 
 
 class TREEWIND_PT_channels(bpy.types.Panel):
@@ -255,7 +296,7 @@ class TREEWIND_PT_uv(bpy.types.Panel):
         me = context.active_object.data
         sub = layout.column()
         sub.enabled = isolated(me) is None
-        channel_toggles(sub, s, ("uv_r", "uv_g", "uv_b"))
+        channel_toggles(sub, s, ("uv_r", "uv_g", "uv_b", "uv_a"), "RGBA")
         layout.operator("tree_wind.uv_copy", icon='UV_SYNC_SELECT')
 
 
@@ -314,10 +355,10 @@ class TREEWIND_PT_uv_editor(bpy.types.Panel):
         if iso:
             layout.label(text=iface_("Painting {:s} of {:s}").format(iso[1], iso[0]),
                          icon='BRUSH_DATA', translate=False)
-        grid = layout.grid_flow(row_major=True, columns=3, even_columns=True, align=True)
+        grid = layout.grid_flow(row_major=True, columns=4, even_columns=True, align=True)
         # while a channel is being painted the UV tools paint that channel
         grid.enabled = iso is None
-        for ch in ('R', 'G', 'B'):
+        for ch in ('R', 'G', 'B', 'A'):
             grid.prop_enum(s, "gradient_channel", ch, text="", icon=ICON[ch])
         brush_values(layout, s)
         layout.row().prop(s, "gradient_blend", expand=True)
@@ -331,15 +372,24 @@ class TREEWIND_PT_uv_editor(bpy.types.Panel):
                      depress=running == 'LINEAR').mode = 'LINEAR'
         row.operator("tree_wind.uv_gradient", text="Radial", icon='SPHERECURVE',
                      depress=running == 'RADIAL').mode = 'RADIAL'
+        row.operator("tree_wind.uv_brush", text="Brush", icon='BRUSH_DATA',
+                     depress=running == 'BRUSH')
         col = layout.column()
         col.use_property_split = True
         col.use_property_decorate = False
         col.prop(s, "gradient_power")
         col.prop(s, "gradient_scope")
+        col.prop(s, "uv_brush_radius")
+        col.prop(s, "uv_brush_hardness")
+        row = layout.row(align=True)
+        row.prop(s, "uv_preview", toggle=True, icon='HIDE_OFF' if s.uv_preview else 'HIDE_ON')
+        sub = row.row(align=True)
+        sub.active = s.uv_preview
+        sub.prop(s, "uv_preview_opacity", text="", slider=True)
         layout.separator()
         sub = layout.column()
         sub.enabled = iso is None
-        channel_toggles(sub, s, ("uv_r", "uv_g", "uv_b"))
+        channel_toggles(sub, s, ("uv_r", "uv_g", "uv_b", "uv_a"), "RGBA")
         layout.operator("tree_wind.uv_copy", icon='UV_SYNC_SELECT')
 
 

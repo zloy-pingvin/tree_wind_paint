@@ -46,25 +46,73 @@ RUNNING = {"mode": None, "token": 0}
 HANDLERS = {}
 
 
+# The region Blender itself has the mouse on. A toolbar or a sidebar drawn
+# over the main region (region overlap) takes the clicks on its buttons only:
+# the empty part of a toolbar belongs to the main region, and only Blender
+# knows where that part is. A cursor callback is drawn just for the region
+# under the mouse, so callbacks for every kind of region tell: the one drawn
+# last is where the mouse is.
+HOVER = {"area": 0, "region": None}
+# a second click soon after the first comes as DOUBLE_CLICK: a press all the same
+PRESSES = {'PRESS', 'DOUBLE_CLICK'}
+CURSORS = {}
+REGION_KINDS = ('WINDOW', 'UI', 'TOOLS', 'TOOL_HEADER', 'HEADER', 'FOOTER', 'TOOL_PROPS', 'HUD',
+                'ASSET_SHELF', 'ASSET_SHELF_HEADER')
+
+
+def _hover(_xy):
+    context = bpy.context
+    HOVER["area"] = context.area.as_pointer() if context.area else 0
+    HOVER["region"] = context.region.type if context.region else None
+
+
+def _watch_hover(space):
+    if space.__name__ in CURSORS:
+        return
+    kind = 'VIEW_3D' if space is bpy.types.SpaceView3D else 'IMAGE_EDITOR'
+    handles = CURSORS[space.__name__] = []
+    for region in REGION_KINDS:
+        try:
+            handles.append(bpy.types.WindowManager.draw_cursor_add(_hover, (), kind, region))
+        except (TypeError, ValueError):
+            pass   # a region kind this Blender does not have
+
+
+def _unwatch_hover(name=None):
+    """Stop watching a space (all spaces without a name) once no tool runs there."""
+    for key in [name] if name else list(CURSORS):
+        if key in CURSORS and not any(k[0] == key for k in HANDLERS):
+            for handle in CURSORS.pop(key):
+                try:
+                    bpy.types.WindowManager.draw_cursor_remove(handle)
+                except (ValueError, RuntimeError):
+                    pass
+    if not CURSORS:
+        HOVER["region"] = None
+
+
 def add_handler(space, token, draw):
     handle = space.draw_handler_add(draw, (), 'WINDOW', 'POST_PIXEL')
     HANDLERS[(space.__name__, token)] = (space, handle)
+    _watch_hover(space)
 
 
 def remove_handler(space, token):
     entry = HANDLERS.pop((space.__name__, token), None)
     if entry is not None:
         entry[0].draw_handler_remove(entry[1], 'WINDOW')
+    _unwatch_hover(space.__name__)
 
 
 def stop_all():
-    """Remove the drawing of every running tool (on unregister)."""
+    """Remove the drawing of every running tool (on unregister, on file load)."""
     for space, handle in list(HANDLERS.values()):
         try:
             space.draw_handler_remove(handle, 'WINDOW')
         except ValueError:
             pass
     HANDLERS.clear()
+    _unwatch_hover()
     RUNNING["mode"] = None
     RUNNING["token"] += 1
     workspace = getattr(bpy.context, "workspace", None)
@@ -77,6 +125,39 @@ def window_region(area):
         if region.type == 'WINDOW':
             return region
     return None
+
+
+def over_window(area, region, event):
+    """The mouse is on the area's main region, as Blender routes clicks.
+
+    With region overlap the toolbar, the sidebar and the tool header lie
+    over the main region. A click on their buttons is theirs; a click on
+    the empty part of a toolbar goes to the main region. Inside such a
+    rectangle the answer is Blender's own (HOVER): the region it had the
+    mouse on at the last redraw. That is at most a frame old while the mouse
+    moves; a tool's own drag does not update it, so a press right where a
+    drag ended counts as one more on the main region.
+    """
+    mx, my = event.mouse_x, event.mouse_y
+    if not (region.x <= mx < region.x + region.width and region.y <= my < region.y + region.height):
+        return False
+    for other in area.regions:
+        if other == region or other.width <= 1 or other.height <= 1:
+            continue
+        if other.x <= mx < other.x + other.width and other.y <= my < other.y + other.height:
+            return HOVER["region"] == 'WINDOW' and HOVER["area"] == area.as_pointer()
+    return True
+
+
+def toggle_off(running, space, mode):
+    """A tool's button pressed again while that tool runs: stop it.
+    Returns True when it did."""
+    if running["mode"] != mode:
+        return False
+    remove_handler(space, running["token"])
+    running["token"] += 1   # the running tool sees it at its next event and ends
+    running["mode"] = None
+    return True
 
 
 def draw_guides(segs, strips):
@@ -134,6 +215,11 @@ class TREEWIND_OT_gradient(bpy.types.Operator):
     # --- setup ----------------------------------------------------------------
 
     def invoke(self, context, event):
+        if toggle_off(RUNNING, bpy.types.SpaceView3D, self.mode):
+            for area in context.screen.areas:
+                area.tag_redraw()
+            context.workspace.status_text_set(None)
+            return {'CANCELLED'}
         area = context.area
         region = window_region(area) if area and area.type == 'VIEW_3D' else None
         if region is None or region.data is None:
@@ -300,13 +386,13 @@ class TREEWIND_OT_gradient(bpy.types.Operator):
         if RUNNING["token"] != self._token or not self._same_mesh(context):
             self._cleanup(context)
             return {'CANCELLED'}
-        inside = 0 <= x < region.width and 0 <= y < region.height
+        inside = over_window(self._area, region, event)
         if event.value == 'PRESS' and (event.type == 'ESC' or (event.type == 'RIGHTMOUSE' and inside)):
             self._cleanup(context)
             return {'CANCELLED'}
         if not dragging:
             # waiting: everything but a press in the viewport goes on to Blender (keys, panel...)
-            if event.type == 'LEFTMOUSE' and event.value == 'PRESS' and inside:
+            if event.type == 'LEFTMOUSE' and event.value in PRESSES and inside:
                 self._refresh(context.active_object)
                 self._a = self._b = (x, y)
                 origin, direction = self._ray(self._a)

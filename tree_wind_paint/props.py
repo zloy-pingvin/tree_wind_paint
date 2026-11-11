@@ -9,8 +9,25 @@ from bpy.props import BoolProperty, EnumProperty, FloatProperty, IntProperty, Po
 from .colors import ICON, preview
 
 
+# Set while an operator changes several channel toggles at once: the view
+# is refreshed once afterwards instead of after every toggle.
+BATCH = {"on": False}
+
+
 def _show_picked(_self, context):
-    preview(context)
+    if not BATCH["on"]:
+        preview(context)
+
+
+def _uv_preview_changed(_self, context):
+    from . import uv_preview   # it imports this module
+    uv_preview.mark_dirty()
+    uv_preview.redraw(context)
+
+
+def _uv_preview_redraw(_self, context):
+    from . import uv_preview
+    uv_preview.redraw(context)
 
 # Enum values are saved in .blend files as numbers: every item has a fixed
 # number that must never change, new items get new numbers.
@@ -24,6 +41,15 @@ ROLE_ITEMS = (
     ('LEAF', "Leaves", "Leaf cards", 2),
     ('SKIP', "Skip", "Leave these faces unpainted", 3),
 )
+
+# What leaves get in alpha (numbers fixed, see ROLE_ITEMS)
+LEAF_AO_ITEMS = (
+    ('BAKE', "Baked AO", "The baked ambient occlusion, as on the bark", 0),
+    ('NONE', "None", "Alpha 1: no shading on leaves", 1),
+    ('RED', "From Red", "The leaf's red channel (flutter: 0 at the stem, 1 at the tip), so "
+                        "the leaf is darker toward the branch", 2),
+)
+
 
 def _brush_colors():
     """Where vertex paint keeps the brush colours: unified settings or the brush."""
@@ -112,9 +138,15 @@ class TreeWindSettings(bpy.types.PropertyGroup):
         name="Ground Gradient", default=0.3, min=0.0, max=1.0, subtype='FACTOR',
         description="Up to this share of tree height the alpha darkens toward the ground "
                     "(0: no ground gradient)")
+    # old on/off switch, kept so files that turned it off keep their choice
     ao_on_leaves: BoolProperty(
-        name="AO on Leaves", default=True,
+        name="AO on Leaves", default=True, options={'HIDDEN'},
         description="Write the shading into leaves too; off: leaves get alpha 1 (no shading)")
+    leaf_ao: EnumProperty(
+        name="Leaf AO", items=LEAF_AO_ITEMS,
+        get=lambda self: self.get("leaf_ao_store", 0 if self.ao_on_leaves else 1),
+        set=lambda self, value: self.__setitem__("leaf_ao_store", value),
+        description="What the leaves get in the alpha channel")
 
     # Grey values of the vertex paint brush colours, in the stored (sRGB)
     # scale: what lands in the channel. Not stored here, they read and
@@ -161,12 +193,15 @@ class TreeWindSettings(bpy.types.PropertyGroup):
     uv_r: BoolProperty(name="R", default=True, description="Copy the red channel")
     uv_g: BoolProperty(name="G", default=False, description="Copy the green channel")
     uv_b: BoolProperty(name="B", default=False, description="Copy the blue channel")
+    uv_a: BoolProperty(name="A", default=False, description="Copy the alpha channel")
 
     gradient_channel: EnumProperty(
         name="Channel", default='R',
         items=(('R', "R", "Leaf flutter", ICON['R'], 0),
                ('G', "G", "Time offset", ICON['G'], 1),
-               ('B', "B", "Branch bend", ICON['B'], 2)))
+               ('B', "B", "Branch bend", ICON['B'], 2),
+               ('A', "A", "Ambient occlusion: every copy of a card gets the same value",
+                ICON['A'], 3)))
     gradient_power: FloatProperty(
         name="Curve", default=1.0, min=0.2, max=16.0,
         description="1 is linear, higher keeps the gradient low until near its end")
@@ -189,6 +224,20 @@ class TreeWindSettings(bpy.types.PropertyGroup):
         items=(('CIRCLE', "Circle", "A circle on the screen: everything inside it as seen", 0),
                ('SPHERE', "Sphere", "A sphere in 3D around the point on the surface where the "
                                     "drag starts", 1)))
+    uv_brush_radius: IntProperty(
+        name="Brush Radius", default=30, min=2, max=500, subtype='PIXEL',
+        description="Radius of the UV brush on the screen ([ and ] while painting)")
+    uv_brush_hardness: FloatProperty(
+        name="Hardness", default=0.5, min=0.0, max=1.0, subtype='FACTOR',
+        description="Share of the brush radius painted at full strength; it fades out beyond")
+    uv_preview: BoolProperty(
+        name="Color Preview", default=False, update=_uv_preview_changed,
+        description="Show in the UV editor the faces the UV tools paint, filled with the picked "
+                    "channel as a grey. Copies of a card that lie on top of each other are "
+                    "drawn once")
+    uv_preview_opacity: FloatProperty(
+        name="Opacity", default=1.0, min=0.1, max=1.0, subtype='FACTOR', update=_uv_preview_redraw,
+        description="Opacity of the color preview: lower it to see the texture through")
     gradient_radius: FloatProperty(
         name="Cylinder Radius", default=0.3, min=0.0001, soft_max=10.0, subtype='DISTANCE',
         description="Radius of the cylinder the linear gradient paints in "
@@ -205,7 +254,8 @@ class TreeWindSettings(bpy.types.PropertyGroup):
         return [c for c, on in (('R', self.paint_r), ('G', self.paint_g), ('B', self.paint_b)) if on]
 
     def uv_channels(self):
-        return [c for c, on in (('R', self.uv_r), ('G', self.uv_g), ('B', self.uv_b)) if on]
+        return [c for c, on in (('R', self.uv_r), ('G', self.uv_g), ('B', self.uv_b),
+                                ('A', self.uv_a)) if on]
 
 
 CLASSES = (TreeWindSettings,)

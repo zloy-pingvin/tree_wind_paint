@@ -26,8 +26,9 @@ scale are left out of the stem's z term and the wind (approximate there).
 """
 
 import bpy
+from bpy.app.handlers import persistent
 
-from .colors import wind_attribute
+from .colors import isolated, wind_attribute
 from .translations import iface_
 
 GROUP = "TWP Wind Preview"
@@ -214,9 +215,19 @@ def modifier(ob):
 
 
 def input_ids(mod):
-    """Modifier keys of the group's inputs, by name."""
+    """Modifier keys of the group's inputs, by name (none without a group)."""
+    if mod.node_group is None:
+        return {}
     return {item.name: item.identifier for item in mod.node_group.interface.items_tree
             if item.item_type == 'SOCKET' and item.in_out == 'INPUT'}
+
+
+def usable(mod):
+    """The modifier has the preview group of this version: its sliders can
+    be read and shown. A user may have cleared the group, and a tree painted
+    with an older version has the older group until the next Play."""
+    return (mod is not None and mod.node_group is not None
+            and mod.node_group.get("twp_version") == GROUP_VERSION)
 
 
 # Blender 5.2 keeps a node modifier's input values in mod.properties.inputs
@@ -285,6 +296,7 @@ SLIDERS = [name for name, *_rest in PARAMS] + ["Wind"]
 def _start(ob, attr_name):
     mod = ob.modifiers.new(MODIFIER, 'NODES')
     mod.node_group = node_group()
+    mod.show_viewport = False   # sync() turns it on while the timeline plays
     mod.show_in_editmode = False
     mod.show_on_cage = False
     set_input(ob, mod, "Attribute", attr_name)
@@ -302,42 +314,159 @@ def _remove(ob):
     mod = modifier(ob)
     if mod is None:
         return
-    # only what differs from the defaults: new defaults then reach old trees
-    defaults = {name: default for name, default, *_rest in PARAMS}
-    values = {}
-    for name in SLIDERS:
-        value = get_input(mod, name)
-        if name == "Wind":
-            if any(abs(v) > 1e-6 for v in value):
-                values[name] = list(value)
-        elif abs(float(value) - defaults[name]) > 1e-6:
-            values[name] = float(value)
-    ob[VALUES_KEY] = values
+    if usable(mod):   # else there are no sliders to read: the values kept before stay
+        # only what differs from the defaults: new defaults then reach old trees
+        defaults = {name: default for name, default, *_rest in PARAMS}
+        values = {}
+        for name in SLIDERS:
+            value = get_input(mod, name)
+            if name == "Wind":
+                if any(abs(v) > 1e-6 for v in value):
+                    values[name] = list(value)
+            elif abs(float(value) - defaults[name]) > 1e-6:
+                values[name] = float(value)
+        ob[VALUES_KEY] = values
     ob.modifiers.remove(mod)
 
 
-def _object_at(ptr):
-    if not ptr:
-        return None
-    return next((o for o in bpy.data.objects if o.as_pointer() == ptr), None)
-
-
-def remove_all():
-    """Take every preview off (on unregister: the tree must not keep moving)."""
+def _previews():
+    """(object, modifier) of every tree with a wind preview."""
     for ob in bpy.data.objects:
-        if ob.type == 'MESH' and modifier(ob) is not None:
-            _remove(ob)
+        if ob.type == 'MESH':
+            mod = modifier(ob)
+            if mod is not None:
+                yield ob, mod
+
+
+# The preview modifier stays on the tree. show_render is the user's on/off
+# for that tree; show_viewport follows playback: the tree moves only while
+# the timeline plays. Exporters (FBX, glTF) take the geometry as the viewport
+# shows it, so a stopped timeline always exports the tree at rest.
+
+def _may_move(ob):
+    # not while painting: the brush works on the mesh at rest
+    return ob.mode == 'OBJECT' and isolated(ob.data) is None
+
+
+def is_playing():
+    wm = bpy.context.window_manager
+    return any(w.screen.is_animation_playing for w in wm.windows) if wm else False
+
+
+def sync(playing):
+    for ob, mod in _previews():
+        on = playing and mod.show_render and _may_move(ob)
+        if mod.show_viewport != on:
+            mod.show_viewport = on
+
+
+def rest(ob):
+    """Show this tree at rest now (a channel is about to be painted)."""
+    mod = modifier(ob)
+    if mod is not None and mod.show_viewport:
+        mod.show_viewport = False
+
+
+@persistent
+def _on_play(*_args):
+    sync(True)
+
+
+@persistent
+def _on_stop(*_args):
+    sync(False)
+
+
+@persistent
+def _on_load(*_args):
+    # a file saved during playback: at rest until the next play
+    sync(False)
+    _watch_modes()   # a new file drops the subscriptions
+
+
+@persistent
+def _on_undo(*_args):
+    # an undo step brings back the modifier as it was then, moving or not
+    sync(is_playing())
+
+
+def _on_mode():
+    # into a paint mode while playing: at rest; back to Object Mode: moving again
+    sync(is_playing())
+
+
+_OWNER = object()
+
+
+def _watch_modes():
+    bpy.msgbus.clear_by_owner(_OWNER)
+    bpy.msgbus.subscribe_rna(key=(bpy.types.Object, "mode"), owner=_OWNER, args=(), notify=_on_mode)
+
+
+_HANDLERS = ((bpy.app.handlers.animation_playback_pre, _on_play),
+             (bpy.app.handlers.animation_playback_post, _on_stop),
+             (bpy.app.handlers.load_post, _on_load),
+             (bpy.app.handlers.undo_post, _on_undo),
+             (bpy.app.handlers.redo_post, _on_undo))
+
+
+def register():
+    for handlers, func in _HANDLERS:
+        if func not in handlers:
+            handlers.append(func)
+    _watch_modes()
+
+
+def unregister():
+    for handlers, func in _HANDLERS:
+        if func in handlers:
+            handlers.remove(func)
+    bpy.msgbus.clear_by_owner(_OWNER)
+    # without the add-on nothing would switch it off: the trees stay at rest
+    for _ob, mod in _previews():
+        mod.show_viewport = False
+        mod.show_render = False
+
+
+def loop_seconds(mod):
+    """Seconds after which the motion repeats exactly, or None (none short).
+
+    Every term is a sine: the stem's at 0.6 and 1.2 x Stem Speed, the
+    branches' at 2 x Branch Speed x (1.14, 0.83, 0.88, 1.20, 0.9, 0.96),
+    the leaves' at 8 x Leaves Speed x the same. They all repeat after
+    2 pi x lcm(5 / (3 Stem Speed), 50 / Branch Speed, 12.5 / Leaves Speed).
+    """
+    from fractions import Fraction
+    from math import gcd, lcm, pi
+    periods = []
+    for name, base in (("Stem Speed", Fraction(5, 3)), ("Branch Speed", Fraction(50)),
+                       ("Leaves Speed", Fraction(25, 2))):
+        speed = Fraction(float(get_input(mod, name))).limit_denominator(100)
+        if speed <= 0:
+            continue
+        periods.append(base / speed)
+    if not periods:
+        return None
+    num = 1
+    den = 0
+    for p in periods:
+        num = lcm(num, p.numerator)
+        den = gcd(den, p.denominator)
+    seconds = 2 * pi * num / den
+    return seconds if seconds <= MAX_LOOP else None
+
+
+MAX_LOOP = 3600.0   # a longer repeat is no use for a looping clip
 
 
 class TREEWIND_OT_wind_preview(bpy.types.Operator):
-    """Run from the panel: the preview plays in a small window of its
-    sliders, and a click anywhere outside that window stops it (playback
-    stops, the frame goes back, the modifier goes away). From a script:
-    toggles the modifier."""
+    """Play / stop the wind: puts the preview modifier on the tree the first
+    time. From a script it only adds or turns on the modifier."""
     bl_idname = "tree_wind.wind_preview"
     bl_label = "Wind Preview"
     bl_description = ("Play the tree's wind in the viewport as UNIGINE moves it, from its wind "
-                      "colours. A click outside the preview window stops it")
+                      "colours; press again to stop. The tree moves only while the timeline "
+                      "plays, so exports always get it at rest")
     bl_options = set()
 
     @classmethod
@@ -345,74 +474,107 @@ class TREEWIND_OT_wind_preview(bpy.types.Operator):
         ob = context.active_object
         return ob is not None and ob.type == 'MESH'
 
-    def _begin(self, context):
-        ob = context.active_object
+    def _ensure(self, ob):
+        mod = modifier(ob)
         attr = wind_attribute(ob.data)
-        if attr is None:
-            self.report({'WARNING'}, iface_("No wind colours yet: run Auto Paint"))
-            return None
-        # by address, not name: the object may be renamed while the preview runs
-        self._ob_ptr = ob.as_pointer()
-        return _start(ob, attr.name)
+        name = attr.name if attr is not None else None
+        if mod is None:
+            if name is None:
+                self.report({'WARNING'}, iface_("No wind colours yet: run Auto Paint"))
+                return None
+            mod = _start(ob, name)
+        else:
+            # the modifier stays on the tree for long: bring it up to date
+            tree = node_group()   # rebuilt here when it is of an older version
+            if not usable(mod):
+                mod.node_group = tree
+            if name is not None and get_input(mod, "Attribute") != name:
+                set_input(ob, mod, "Attribute", name)   # the wind colours were renamed
+        mod.show_render = True   # Play on a tree means wind on that tree
+        return mod
 
     def invoke(self, context, event):
         ob = context.active_object
-        if modifier(ob) is not None:   # left over: just take it off
-            _remove(ob)
-            return {'FINISHED'}
-        if self._begin(context) is None:
-            return {'CANCELLED'}
         screen = context.screen
-        self._played = not screen.is_animation_playing
-        if self._played:
-            bpy.ops.screen.animation_play()
-        return context.window_manager.invoke_props_dialog(
-            self, width=320, title=iface_("Wind Preview"), confirm_text=iface_("Stop"))
-
-    def draw(self, context):
-        ob = _object_at(getattr(self, "_ob_ptr", 0))
-        mod = modifier(ob)
-        if mod is None or mod.node_group is None:
-            return
-        col = self.layout.column(align=True)
-        col.use_property_split = True
-        col.use_property_decorate = False
-        # named as in the UNIGINE material editor (English there), so values carry over
-        groups = (("Stem Offset", "Stem Radius", "Stem Speed", "Stem Noise"),
-                  ("Branch Offset", "Branch Speed"),
-                  ("Leaves Offset", "Leaves Speed", "Leaves Noise"))
-        for group in groups:
-            for name in group:
-                draw_input(col, mod, name, text=name, translate=False)
-            col.separator()
-        draw_input(col, mod, "Wind", text="Wind")
-        hint = self.layout.row()
-        hint.active = False
-        hint.label(text="Click outside this window to stop", icon='INFO')
-
-    def _stop(self, context):
-        ob = _object_at(getattr(self, "_ob_ptr", 0))
-        if ob is not None:
-            _remove(ob)
-        else:
-            # an undo step remade the objects: only one preview runs at a time
-            remove_all()
-        if getattr(self, "_played", False) and context.screen is not None                 and context.screen.is_animation_playing:
-            bpy.ops.screen.animation_cancel(restore_frame=True)
-
-    def execute(self, context):
-        if hasattr(self, "_ob_ptr"):   # Stop in the window
-            self._stop(context)
+        if screen is not None and screen.is_animation_playing:
+            bpy.ops.screen.animation_cancel(restore_frame=False)
             return {'FINISHED'}
-        ob = context.active_object
-        if modifier(ob) is not None:
-            _remove(ob)
-        elif self._begin(context) is None:
+        if isolated(ob.data) is not None:
+            self.report({'WARNING'}, iface_("Apply or cancel the channel being painted first"))
             return {'CANCELLED'}
+        had = modifier(ob) is not None
+        if self._ensure(ob) is None:
+            return {'CANCELLED'}
+        mode = ob.mode
+        if mode != 'OBJECT':
+            bpy.ops.object.mode_set(mode='OBJECT')
+        if not had or mode != 'OBJECT':
+            # its own undo step: Ctrl+Z takes back this and not the edit before it
+            bpy.ops.ed.undo_push(message=iface_("Wind Preview"))
+        bpy.ops.screen.animation_play()
         return {'FINISHED'}
 
-    def cancel(self, context):
-        self._stop(context)
+    def execute(self, context):
+        if self._ensure(context.active_object) is None:
+            return {'CANCELLED'}
+        sync(is_playing())
+        return {'FINISHED'}
 
 
-CLASSES = (TREEWIND_OT_wind_preview,)
+class TREEWIND_OT_wind_toggle(bpy.types.Operator):
+    bl_idname = "tree_wind.wind_toggle"
+    bl_label = "Wind on This Tree"
+    bl_description = "Whether this tree moves with the wind while the timeline plays, and in renders"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    @classmethod
+    def poll(cls, context):
+        return modifier(context.active_object) is not None
+
+    def execute(self, context):
+        mod = modifier(context.active_object)
+        mod.show_render = not mod.show_render
+        sync(is_playing())
+        return {'FINISHED'}
+
+
+class TREEWIND_OT_wind_preview_remove(bpy.types.Operator):
+    bl_idname = "tree_wind.wind_preview_remove"
+    bl_label = "Remove Wind Preview"
+    bl_description = "Take the wind preview modifier off this tree (its values are kept)"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    @classmethod
+    def poll(cls, context):
+        return modifier(context.active_object) is not None
+
+    def execute(self, context):
+        _remove(context.active_object)
+        return {'FINISHED'}
+
+
+class TREEWIND_OT_wind_loop_range(bpy.types.Operator):
+    bl_idname = "tree_wind.wind_loop_range"
+    bl_label = "Loop Frame Range"
+    bl_description = ("Set the scene's frame range to one full repeat of the wind, so playback "
+                      "and renders loop")
+    bl_options = {'REGISTER', 'UNDO'}
+
+    @classmethod
+    def poll(cls, context):
+        mod = modifier(context.active_object)
+        return usable(mod) and loop_seconds(mod) is not None
+
+    def execute(self, context):
+        scene = context.scene
+        seconds = loop_seconds(modifier(context.active_object))
+        frames = max(1, round(seconds * scene.render.fps / scene.render.fps_base))
+        # the motion repeats from any frame: keep the start, end one repeat later
+        scene.frame_end = scene.frame_start + frames - 1
+        self.report({'INFO'}, iface_("Frames {:d}-{:d}: the wind repeats every {:.2f} s").format(
+            scene.frame_start, scene.frame_end, seconds))
+        return {'FINISHED'}
+
+
+CLASSES = (TREEWIND_OT_wind_preview, TREEWIND_OT_wind_toggle, TREEWIND_OT_wind_preview_remove,
+           TREEWIND_OT_wind_loop_range)

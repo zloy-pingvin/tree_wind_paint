@@ -10,12 +10,13 @@ the grey back into that channel only; the other channels never change.
 
 import bpy
 import numpy as np
-from bpy.props import EnumProperty, FloatProperty, IntProperty
+from bpy.props import BoolProperty, EnumProperty, FloatProperty, IntProperty
 
 from .colors import (BRANCHES_ATTR, CHANNEL_INDEX, ISO_CH_KEY, ISO_SRC_KEY, PREVIEW_ATTR, TEMP_ATTR,
                      ObjectMode, blend_values, drop_helper, isolated, paint_mask, preview,
                      read_corners, set_active, show_colors, wind_attribute, write_channels,
                      write_corners)
+from . import wind_preview
 from .translations import iface_
 
 CHANNEL_ITEMS = (
@@ -65,6 +66,7 @@ class TREEWIND_OT_channel_edit(bpy.types.Operator):
                 return {'CANCELLED'}
             self.report({'ERROR'}, iface_("Apply or cancel the channel being painted first"))
             return {'CANCELLED'}
+        wind_preview.rest(ob)   # paint the tree at rest, not as the wind moves it
         with ObjectMode(ob):
             attr = wind_attribute(me, create=True)
             # by name: adding or removing a layer leaves old references pointing elsewhere
@@ -203,6 +205,8 @@ class TREEWIND_OT_levels(bpy.types.Operator):
                              description="Value the input black becomes")
     out_white: FloatProperty(name="Output White", default=1.0, min=0.0, max=1.0, precision=3,
                              description="Value the input white becomes")
+    invert: BoolProperty(name="Invert", default=False,
+                         description="Turn the result over: black becomes white (after the levels)")
 
     @classmethod
     def poll(cls, context):
@@ -222,6 +226,8 @@ class TREEWIND_OT_levels(bpy.types.Operator):
         col.label(text="Output")
         col.prop(self, "out_black")
         col.prop(self, "out_white")
+        col.separator()
+        col.prop(self, "invert", toggle=True, icon='ARROW_LEFTRIGHT')
 
     def execute(self, context):
         ob = context.active_object
@@ -234,8 +240,51 @@ class TREEWIND_OT_levels(bpy.types.Operator):
             t = np.clip((v - self.in_black) / max(self.in_white - self.in_black, 1e-6), 0.0, 1.0)
             t = t ** (1.0 / self.gamma)
             new = np.clip(self.out_black + t * (self.out_white - self.out_black), 0.0, 1.0)
+            if self.invert:
+                new = 1.0 - new
             rgba[mask, :3] = new[mask, None]
             write_corners(me, tmp, rgba, mask)
+        return {'FINISHED'}
+
+
+class TREEWIND_OT_pick_channels(bpy.types.Operator):
+    bl_idname = "tree_wind.pick_channels"
+    bl_label = "Pick Channel"
+    bl_description = ("Show and paint only this channel. Shift: add it to the channels already "
+                      "on (or take it off)")
+    bl_options = {'REGISTER', 'UNDO'}
+
+    channel: EnumProperty(name="Channel", items=CHANNEL_ITEMS + (('ALL', "All", "", 4),))
+    extend: BoolProperty(name="Extend", default=False, options={'SKIP_SAVE'})
+
+    @classmethod
+    def description(cls, context, properties):
+        if properties.channel == 'ALL':
+            return iface_("All channels: R G B A")
+        return iface_(cls.bl_description)
+
+    def invoke(self, context, event):
+        self.extend = event.shift
+        return self.execute(context)
+
+    def execute(self, context):
+        from .props import BATCH
+        s = context.scene.tree_wind
+        names = {'R': "paint_r", 'G': "paint_g", 'B': "paint_b", 'A': "paint_a"}
+        BATCH["on"] = True
+        try:
+            for ch, name in names.items():
+                if self.channel == 'ALL':
+                    on = True
+                elif self.extend:
+                    on = (not getattr(s, name)) if ch == self.channel else getattr(s, name)
+                else:
+                    on = ch == self.channel
+                if getattr(s, name) != on:
+                    setattr(s, name, on)
+        finally:
+            BATCH["on"] = False
+        preview(context)
         return {'FINISHED'}
 
 
@@ -281,6 +330,7 @@ class TREEWIND_OT_show_wind(bpy.types.Operator):
 
 
 CLASSES = (
+    TREEWIND_OT_pick_channels,
     TREEWIND_OT_channel_edit,
     TREEWIND_OT_channel_apply,
     TREEWIND_OT_channel_cancel,

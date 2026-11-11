@@ -7,7 +7,7 @@ import bpy
 import numpy as np
 
 from . import analysis, bake_ao
-from .colors import (BRANCHES_ATTR, ObjectMode, isolated, preview, remember_wind_attribute,
+from .colors import (BRANCHES_ATTR, ObjectMode, isolated, preview, read_corners, remember_wind_attribute,
                      set_active, show_colors, wind_attribute, write_channels)
 from .translations import iface_
 
@@ -86,16 +86,21 @@ class TREEWIND_OT_auto_paint(bpy.types.Operator):
                 try:
                     ao = bake_ao.ambient_occlusion(context, ob, md, tree.height,
                                                    settings.ao_distance, tree, face_role,
-                                                   leaves=settings.ao_on_leaves)
+                                                   leaves=settings.leaf_ao == 'BAKE')
                 except RuntimeError as ex:
                     # R G B are written already: finish, so the change stays one undo step
                     ao_error = str(ex)
                 else:
                     alpha = ao * bake_ao.ground_gradient(md, settings.ground_height, zmin, tree.height)
-                    if not settings.ao_on_leaves:
-                        alpha[face_role[md.loop_poly] == analysis.LEAF] = 1.0
                     # the bake added and removed an attribute: look ours up again
-                    write_channels(me, me.color_attributes[name], alpha, ['A'], mask)
+                    attr = me.color_attributes[name]
+                    leaf = face_role[md.loop_poly] == analysis.LEAF
+                    if settings.leaf_ao == 'NONE':
+                        alpha[leaf] = 1.0
+                    elif settings.leaf_ao == 'RED':
+                        # the red channel as it stands now (just painted, or by hand)
+                        alpha[leaf] = read_corners(me, attr)[leaf, 0]
+                    write_channels(me, attr, alpha, ['A'], mask)
                     channels = channels + ['A']
             set_active(me, name)
         show_colors(context)
