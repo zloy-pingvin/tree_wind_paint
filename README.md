@@ -60,7 +60,11 @@ You’ll also find a **Tree Wind** panel in the UV Editor sidebar. Cycles is nee
 
 Use **Show Branches** to see how the tree was split into branches. If something looks wrong, check the material roles first. **Bare Branches** keeps dead or leafless wood rigid; **Skip** leaves faces unpainted. The **Tree Structure** settings let you adjust where the trunk splits into limbs.
 
+Grass and leaf cards can be painted without a trunk. Use the **Leaves** role for their material, or **Auto** for grass materials. On meshes with leaf faces and no bark or bare branch faces, **Phase Link Distance** appears under **Phase Seed**. It sets how close two vertices must be for their cards to share a phase (G). The default is 0.005 local Blender units. Zero links exact matches. Links can form chains. **Show Branches** displays the groups. On trees, leaves inherit their branch's phase. Flutter (R) and bend (B) rise from each freestanding card's bottom edge to its tip along local Z. Flat cards use their longest horizontal axis. All **Leaf AO** modes work on grass. Only **Baked AO** requires Cycles on a foliage-only mesh.
+
 Press **Show Wind Colors** to return to the painted result. In **Object Mode**, selecting one channel shows it in greyscale; turning on R, G and B shows the combined colours.
+
+**Reset Settings**, below **Wind Preview**, restores the scene’s Auto Paint and Tree Structure defaults and returns the selected mesh’s crown pivot to its automatic centre. Press **Auto Paint** to repaint with those settings.
 
 ## Gradients with bounds
 
@@ -134,6 +138,8 @@ Colours are copied to matching UV corners **within the same material**. While a 
 | **Leaves Offset, Speed, Noise** | Leaf flutter, weighted by **R**. **G** offsets the animation phase between branches. |
 | **Wind** | The wind vector. |
 
+Inside **Wind Preview**, **Reset Wind Parameters** restores the stem, branch and leaf settings and the wind vector for the selected tree.
+
 The preview follows UNIGINE's `mesh_base` formula with leaves set to *geometry vertex color based*. The parameter names and slider scaling follow that material, so you can enter its animation settings directly. Calculations use the mesh's local coordinates; object rotation and scale can make the result differ from the engine. Other wind shaders may interpret the colours differently.
 
 The preview is a Geometry Nodes modifier (`TWP_WindPreview`) that stays on the tree. It moves the tree only while the timeline plays, and it is at rest while you paint a channel, in Edit Mode and paint modes, and during the AO bake. **Wind on this tree** turns it off for one tree; the **✕** button removes the modifier and keeps its settings for next time.
@@ -149,7 +155,13 @@ The panel shows after how long the motion repeats at the current speeds. **Loop 
 | **R** | Leaf flutter | 0 at the leaf’s stem, increasing towards its tip. Matching UV corners within the same material get matching values. |
 | **G** | Phase / time offset | One value per branch, shared by its twigs and leaves. |
 | **B** | Branch bend | 0 on the trunk, increasing towards the tips. Child branches continue from their parent’s value at the joint. |
-| **A** | Ambient occlusion | Optional Cycles bake, with extra darkening near the ground controlled by **Ground Gradient**. **Leaf AO** in the settings chooses what leaves get: the baked AO, none, or their red channel, which darkens each leaf towards the branch. |
+| **A** | Ambient occlusion | The bark uses a Cycles bake and **Ground Gradient**. **Leaf AO** sets the shading on foliage. |
+
+Under **Settings → Leaf AO**, the default **Crown Depth** mode shades leaves by their distance beneath the outer surface of nearby foliage. **Crown Center** gives a smoother gradient from the dark centre to the bright edges of the foliage bounds. You can also use **Baked AO**, **From Red** or **None**. **Leaf AO Black Point** sets the darkest possible leaf alpha (default 0.10). At 0.3 a black leaf becomes 0.3 and a white leaf stays at 1. Select **A** alone and press **Auto Paint** to update shading while keeping your painted wind channels.
+
+**AO Range** defaults to 0.26 of the tree height. **Ground Gradient** defaults to 0.10, fading the extra ground shading over the lowest tenth of the tree.
+
+In **Crown Center** mode, **Crown Pivot Offset** moves the centre along the selected mesh’s local X, Y and Z axes. The orange marker follows the offset immediately. A line connects it to the automatic centre. Set all three values to zero to return there, or press **Auto Paint** to apply the current position.
 
 The trunk stays at **B = 0** in this add-on because trunk sway is handled separately by the shader, usually by height. Engine conventions differ: the CRYENGINE and Lumberyard articles below describe an inverted blue bend channel. Check your shader’s expected values before exporting.
 

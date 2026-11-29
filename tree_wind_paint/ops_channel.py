@@ -14,7 +14,7 @@ from bpy.props import BoolProperty, EnumProperty, FloatProperty, IntProperty
 
 from .colors import (BRANCHES_ATTR, CHANNEL_INDEX, ISO_CH_KEY, ISO_SRC_KEY, PREVIEW_ATTR, TEMP_ATTR,
                      ObjectMode, blend_values, drop_helper, isolated, paint_mask, preview,
-                     read_corners, set_active, show_colors, wind_attribute, write_channels,
+                     read_corners, set_active, show_colors, srgb_to_linear, wind_attribute, write_channels,
                      write_corners)
 from . import wind_preview
 from .translations import iface_
@@ -44,6 +44,12 @@ def _drop_temp(me):
         set_active(me, src)
 
 
+def _native_grey(me, attr, channel):
+    """The native RGB value used for an untouched float working copy."""
+    value = read_corners(me, attr, "color")[:, CHANNEL_INDEX[channel]]
+    return srgb_to_linear(value) if channel == 'A' else value
+
+
 class TREEWIND_OT_channel_edit(bpy.types.Operator):
     bl_idname = "tree_wind.channel_edit"
     bl_label = "Paint Channel"
@@ -71,13 +77,16 @@ class TREEWIND_OT_channel_edit(bpy.types.Operator):
             attr = wind_attribute(me, create=True)
             # by name: adding or removing a layer leaves old references pointing elsewhere
             src_name = attr.name
-            grey = read_corners(me, attr)[:, CHANNEL_INDEX[self.channel]]
+            data_type = attr.data_type
+            field = "color" if data_type == 'FLOAT_COLOR' else "color_srgb"
+            grey = (_native_grey(me, attr, self.channel) if data_type == 'FLOAT_COLOR'
+                    else read_corners(me, attr)[:, CHANNEL_INDEX[self.channel]])
             rgba = np.ones((len(grey), 4), np.float32)
             rgba[:, :3] = grey[:, None]
             drop_helper(me, TEMP_ATTR)
             drop_helper(me, PREVIEW_ATTR)
-            tmp = me.color_attributes.new(TEMP_ATTR, 'BYTE_COLOR', 'CORNER')
-            tmp.data.foreach_set("color_srgb", rgba.ravel())
+            tmp = me.color_attributes.new(TEMP_ATTR, data_type, 'CORNER')
+            tmp.data.foreach_set(field, rgba.ravel())
             me[ISO_SRC_KEY] = src_name
             me[ISO_CH_KEY] = self.channel
             set_active(me, TEMP_ATTR)
@@ -109,8 +118,21 @@ class TREEWIND_OT_channel_apply(bpy.types.Operator):
                     "Attribute \"{:s}\" is gone: give the wind colours that name again, "
                     "or Cancel").format(src_name))
                 return {'CANCELLED'}
-            grey = read_corners(me, me.color_attributes[TEMP_ATTR])[:, :3].mean(axis=1)
-            write_channels(me, src, grey, [channel])
+            tmp = me.color_attributes[TEMP_ATTR]
+            grey = read_corners(me, tmp)[:, :3].mean(axis=1)
+            if src.data_type == 'FLOAT_COLOR' and tmp.data_type == 'FLOAT_COLOR':
+                # A float layer can contain much more than eight bits. Compare
+                # the working grey in its native storage, including alpha edits
+                # (alpha has no sRGB transfer). Average all incident corners
+                # as usual when the original layer is on points.
+                original = _native_grey(me, src, channel)
+                changed = np.any(read_corners(me, tmp, "color")[:, :3] != original[:, None], axis=1)
+                if np.any(changed):
+                    rgba = read_corners(me, src).copy()
+                    rgba[changed, CHANNEL_INDEX[channel]] = grey[changed]
+                    write_corners(me, src, rgba)
+            else:
+                write_channels(me, src, grey, [channel])
             _drop_temp(me)
         show_colors(context)
         preview(context)

@@ -34,7 +34,7 @@ BURIED_REACH = 4.0  # how deep (in JOINT_BLEND) a buried branch base is still lo
 CLEAN_STEPS = 20    # passes filling in the AO of bark vertices other pieces touch
 CLEAN_REACH = 0.01  # share of the tree height: farthest a touching piece's shade is removed
 
-# AO only depends on the geometry and the distance: keep it per mesh.
+# Reuse the last object's bake while its geometry, shading and distance match.
 _cache = {}
 
 
@@ -89,8 +89,10 @@ def _bake(context, ob, distance, plain=False):
         # every bake setting that matters is given: the scene's own (Selected
         # to Active, a cage...) are for the user's bakes, not this one
         with wind_preview.suspended(ob):   # bake the tree at rest
-            bpy.ops.object.bake(type='AO', target='VERTEX_COLORS', use_clear=True,
-                                use_selected_to_active=False, use_cage=False)
+            result = bpy.ops.object.bake(type='AO', target='VERTEX_COLORS', use_clear=True,
+                                         use_selected_to_active=False, use_cage=False)
+            if 'FINISHED' not in result:
+                raise RuntimeError(iface_("Cycles cancelled the AO bake"))
         # linear: AO is a fraction of open sky, not a colour to display
         attr = me.color_attributes[tmp_name]
         buf = np.empty(len(attr.data) * 4, np.float32)
@@ -440,14 +442,20 @@ def _image_items(image, items):
             pass
 
 
-def _node_tree_items(tree, items, seen):
+def _node_tree_items(tree, items, seen, mesh_attributes):
     """Everything in a node tree that can change what it renders, node groups
     included (once each)."""
-    if tree is None or tree.name in seen:
+    # Embedded shader trees of different materials can all be named "Shader Nodetree".
+    if tree is None or tree in seen:
         return
-    seen.add(tree.name)
+    seen.add(tree)
     for node in tree.nodes:
         items.append((node.name, node.bl_idname, node.mute))
+        if node.type == 'ATTRIBUTE' and node.attribute_type == 'GEOMETRY' and node.attribute_name:
+            mesh_attributes.add(node.attribute_name)
+        elif node.type == 'VERTEX_COLOR':
+            # An empty layer name means the render color attribute.
+            mesh_attributes.add(node.layer_name)
         image = getattr(node, "image", None)
         if image is not None:
             _image_items(image, items)
@@ -466,7 +474,10 @@ def _node_tree_items(tree, items, seen):
         # RGB, Value and the like keep their value on the output
         for sock in list(node.inputs) + list(node.outputs):
             items.append((sock.identifier, _socket_value(sock)))
-        _node_tree_items(getattr(node, "node_tree", None), items, seen)
+        group = getattr(node, "node_tree", None)
+        if group is not None:
+            items.append((group.name, group.library.filepath if group.library else None))
+            _node_tree_items(group, items, seen, mesh_attributes)
     for link in tree.links:
         items.append((link.from_node.name, link.from_socket.identifier,
                       link.to_node.name, link.to_socket.identifier, link.is_muted))
@@ -492,6 +503,33 @@ def _node_inputs(mod):
     return out
 
 
+def _hash_shader_attributes(h, me, names):
+    """Hash the actual mesh data sampled by Attribute and Color Attribute shader nodes."""
+    for name in sorted(names):
+        name = name or me.color_attributes.default_color_name
+        attr = me.attributes.get(name)
+        if attr is None:
+            h.update(repr((name, None)).encode())
+            continue
+        h.update(repr((name, attr.domain, attr.data_type, len(attr.data))).encode())
+        if not len(attr.data):
+            continue
+        first = attr.data[0]
+        for field in ("color", "vector", "value"):
+            prop = first.bl_rna.properties.get(field)
+            if prop is None:
+                continue
+            dtype = {"FLOAT": np.float32, "INT": np.int32, "BOOLEAN": np.bool_}.get(prop.type)
+            if dtype is not None:
+                width = max(1, prop.array_length)
+                values = np.empty(len(attr.data) * width, dtype=dtype)
+                attr.data.foreach_get(field, values)
+                h.update(values.tobytes())
+            else:
+                h.update(repr([getattr(item, field) for item in attr.data]).encode())
+            break
+
+
 def _bake_key(context, ob, md, distance_share, height=None):
     """Something that changes whenever the bake could come out different: the
     geometry as rendered (modifiers, shape keys), the UVs (where a leaf card
@@ -509,8 +547,10 @@ def _bake_key(context, ob, md, distance_share, height=None):
     h.update(repr(render_uv).encode())
     items = []
     seen = set()
+    attribute_names = set()
     # the wind preview is not part of the tree: it is off while baking
-    mods = [m for m in ob.modifiers if m.name != wind_preview.MODIFIER]
+    preview_modifier = wind_preview.modifier(ob)
+    mods = [m for m in ob.modifiers if m != preview_modifier]
     if mods or me.shape_keys is not None:
         with wind_preview.suspended(ob):
             evaluated = ob.evaluated_get(context.evaluated_depsgraph_get()).data
@@ -527,14 +567,15 @@ def _bake_key(context, ob, md, distance_share, height=None):
             if mod.type == 'NODES':
                 # its node tree and the values given to it: off in the viewport,
                 # it still renders, and the geometry above does not show it
-                _node_tree_items(mod.node_group, items, seen)
+                _node_tree_items(mod.node_group, items, seen, attribute_names)
                 items.append(_node_inputs(mod))
     h.update(np.round(np.array(ob.matrix_world)[:3, :3], 6).tobytes())
     for slot in ob.material_slots:
         mat = slot.material
         items.append(mat.name if mat else None)
         if mat is not None:
-            _node_tree_items(mat.node_tree, items, seen)
+            _node_tree_items(mat.node_tree, items, seen, attribute_names)
+    _hash_shader_attributes(h, me, attribute_names)
     h.update(repr(items).encode())
     # the AO distance is a share of the tree's height, which the roles change
     # (a material set to Skip) without touching the geometry
@@ -574,26 +615,29 @@ def ambient_occlusion(context, ob, md, height, distance_share, tree=None, face_r
     their AO from a second bake with plain materials (see _bake).
     """
     scale = abs(float(np.linalg.det(np.array(ob.matrix_world)[:3, :3]))) ** (1.0 / 3.0)
-    key = _bake_key(context, ob, md, distance_share, height)
+    foliage_only = tree is not None and tree.root is None
+    plain_leaves = leaves and face_role is not None and _see_through(ob, md, face_role)
+    # With no bark, one opaque-material bake covers every painted corner.
+    plain_object = foliage_only and plain_leaves
+    key = (_bake_key(context, ob, md, distance_share, height), plain_object)
     distance = max(distance_share * height * scale, 1e-4)
     hit = _cache.get(ob.name)
     if hit is None or hit["key"] != key:
-        ao = _bake(context, ob, distance)
+        ao = _bake(context, ob, distance, plain=plain_object)
         hit = {"key": key, "raw": _per_vertex(md, ao), "leaf_raw": None,
                "fixed_for": None, "fixed": None}
         _cache.clear()
         _cache[ob.name] = hit
     ao = hit["raw"]
     leaf_v = None
-    if leaves and face_role is not None:
+    if plain_leaves and not plain_object:
         leaf_f = face_role[md.loop_poly] == analysis.LEAF
-        if leaf_f.any() and _see_through(ob, md, face_role):
-            if hit["leaf_raw"] is None:
-                hit["leaf_raw"] = _per_vertex(md, _bake(context, ob, distance, plain=True))
-            leaf_v = np.zeros(md.nv, bool)
-            leaf_v[md.loop_vert[leaf_f]] = True
-            ao = np.where(leaf_v, hit["leaf_raw"], ao)
-    if tree is None:
+        if hit["leaf_raw"] is None:
+            hit["leaf_raw"] = _per_vertex(md, _bake(context, ob, distance, plain=True))
+        leaf_v = np.zeros(md.nv, bool)
+        leaf_v[md.loop_vert[leaf_f]] = True
+        ao = np.where(leaf_v, hit["leaf_raw"], ao)
+    if tree is None or foliage_only:
         return _smooth(md, ao)[md.loop_vert]
     # the joints depend on the tree too: repainting with the same structure is free
     done = hit["fixed_for"]

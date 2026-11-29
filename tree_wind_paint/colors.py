@@ -103,12 +103,25 @@ def loop_verts(me):
     return lv
 
 
-def read_corners(me, attr):
-    """RGBA per corner (sRGB) whatever the attribute's domain."""
+def read_elements(attr, field="color_srgb"):
     n = len(attr.data)
     buf = np.empty(n * 4, np.float32)
-    attr.data.foreach_get("color_srgb", buf)
-    buf = buf.reshape(n, 4)
+    attr.data.foreach_get(field, buf)
+    return buf.reshape(n, 4)
+
+
+def srgb_to_linear(values):
+    """RGB components for Blender's native float storage; alpha stays linear."""
+    out = np.array(values, dtype=np.float32, copy=True)
+    low = out <= .04045
+    out[low] /= 12.92
+    out[~low] = ((out[~low] + .055) / 1.055) ** 2.4
+    return out
+
+
+def read_corners(me, attr, field="color_srgb"):
+    """RGBA per corner (sRGB by default) whatever the attribute's domain."""
+    buf = read_elements(attr, field)
     if attr.domain == 'POINT':
         return buf[loop_verts(me)]
     return buf
@@ -125,9 +138,8 @@ def write_corners(me, attr, rgba, mask=None):
     if mask is None:
         mask = np.ones(len(rgba), bool)
     n = len(attr.data)
-    cur = np.empty(n * 4, np.float32)
-    attr.data.foreach_get("color_srgb", cur)
-    cur = cur.reshape(n, 4)
+    original = read_elements(attr)
+    cur = original.copy()
     if attr.domain == 'POINT':
         lv = loop_verts(me)
         total = np.bincount(lv, minlength=n)
@@ -137,7 +149,18 @@ def write_corners(me, attr, rgba, mask=None):
         cur[whole] = sums[whole] / total[whole, None]
     else:
         cur[mask] = rgba[mask]
-    attr.data.foreach_set("color_srgb", cur.ravel())
+    if attr.data_type == 'FLOAT_COLOR':
+        # Even an unchanged float can drift when Blender reads and writes it
+        # through color_srgb. Keep the original linear bits for every channel
+        # and element the tool left alone.
+        native = read_elements(attr, "color")
+        changed = cur != original
+        rgb = changed[:, :3]
+        native[:, :3][rgb] = srgb_to_linear(cur[:, :3][rgb])
+        native[changed[:, 3], 3] = cur[changed[:, 3], 3]
+        attr.data.foreach_set("color", native.ravel())
+    else:
+        attr.data.foreach_set("color_srgb", cur.ravel())
     me.update()
 
 

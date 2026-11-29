@@ -33,6 +33,7 @@ from .translations import iface_
 
 GROUP = "TWP Wind Preview"
 MODIFIER = "TWP_WindPreview"
+MODIFIER_UID = "twp_wind_preview_modifier_uid"
 GROUP_VERSION = 4   # bump when the node tree below changes: old groups get rebuilt
 
 # What the engine multiplies the material's sliders by before the shader
@@ -200,18 +201,36 @@ def _build(tree):
     tree["twp_version"] = GROUP_VERSION
 
 
+def _wind_group(tree):
+    # Existing releases already stamp their group. The display name belongs
+    # to the user and is not evidence that we may modify or remove anything.
+    return tree is not None and tree.bl_idname == 'GeometryNodeTree' and "twp_version" in tree
+
+
 def node_group():
-    tree = bpy.data.node_groups.get(GROUP)
-    if tree is None or tree.bl_idname != 'GeometryNodeTree':
-        tree = bpy.data.node_groups.new(GROUP, 'GeometryNodeTree')
-    if tree.get("twp_version") != GROUP_VERSION:
-        _build(tree)
+    for tree in bpy.data.node_groups:
+        if _wind_group(tree) and tree.get("twp_version") == GROUP_VERSION and tree.library is None:
+            return tree
+    tree = bpy.data.node_groups.new(GROUP, 'GeometryNodeTree')
+    _build(tree)
     return tree
 
 
 def modifier(ob):
     """The preview modifier of this object, if it has one."""
-    return ob.modifiers.get(MODIFIER) if ob is not None else None
+    if ob is None:
+        return None
+    uid = ob.get(MODIFIER_UID)
+    for mod in ob.modifiers:
+        if mod.type != 'NODES':
+            continue
+        if mod.persistent_uid == uid and (mod.node_group is None or _wind_group(mod.node_group)):
+            return mod
+        # Pre-UID .blend files identify their preview by its original name
+        # and its stamped group. Do not adopt arbitrary uses of the group.
+        if mod.name == MODIFIER and _wind_group(mod.node_group):
+            return mod
+    return None
 
 
 def input_ids(mod):
@@ -226,7 +245,7 @@ def usable(mod):
     """The modifier has the preview group of this version: its sliders can
     be read and shown. A user may have cleared the group, and a tree painted
     with an older version has the older group until the next Play."""
-    return (mod is not None and mod.node_group is not None
+    return (mod is not None and mod.type == 'NODES' and mod.node_group is not None
             and mod.node_group.get("twp_version") == GROUP_VERSION)
 
 
@@ -296,6 +315,7 @@ SLIDERS = [name for name, *_rest in PARAMS] + ["Wind"]
 def _start(ob, attr_name):
     mod = ob.modifiers.new(MODIFIER, 'NODES')
     mod.node_group = node_group()
+    ob[MODIFIER_UID] = mod.persistent_uid
     mod.show_viewport = False   # sync() turns it on while the timeline plays
     mod.show_in_editmode = False
     mod.show_on_cage = False
@@ -327,6 +347,8 @@ def _remove(ob):
                 values[name] = float(value)
         ob[VALUES_KEY] = values
     ob.modifiers.remove(mod)
+    if MODIFIER_UID in ob:
+        del ob[MODIFIER_UID]
 
 
 def _previews():
@@ -437,13 +459,18 @@ def loop_seconds(mod):
     2 pi x lcm(5 / (3 Stem Speed), 50 / Branch Speed, 12.5 / Leaves Speed).
     """
     from fractions import Fraction
-    from math import gcd, lcm, pi
+    from math import gcd, isclose, lcm, pi
     periods = []
     for name, base in (("Stem Speed", Fraction(5, 3)), ("Branch Speed", Fraction(50)),
                        ("Leaves Speed", Fraction(25, 2))):
-        speed = Fraction(float(get_input(mod, name))).limit_denominator(100)
-        if speed <= 0:
+        value = float(get_input(mod, name))
+        if value == 0:
             continue
+        # Recover normal decimal slider inputs from their Blender float32.
+        # An arbitrary nearby rational (especially zero) is a different motion.
+        speed = Fraction(value).limit_denominator(10000)
+        if not isclose(float(speed), value, rel_tol=2**-24, abs_tol=0.):
+            return None
         periods.append(base / speed)
     if not periods:
         return None
@@ -485,9 +512,14 @@ class TREEWIND_OT_wind_preview(bpy.types.Operator):
             mod = _start(ob, name)
         else:
             # the modifier stays on the tree for long: bring it up to date
-            tree = node_group()   # rebuilt here when it is of an older version
             if not usable(mod):
-                mod.node_group = tree
+                old_inputs = input_ids(mod)
+                saved = {key: tuple(get_input(mod, key)) if key == "Wind" else get_input(mod, key)
+                         for key in SLIDERS if key in old_inputs}
+                mod.node_group = node_group()
+                for key, value in saved.items():
+                    set_input(ob, mod, key, value)
+            ob[MODIFIER_UID] = mod.persistent_uid
             if name is not None and get_input(mod, "Attribute") != name:
                 set_input(ob, mod, "Attribute", name)   # the wind colours were renamed
         mod.show_render = True   # Play on a tree means wind on that tree
@@ -538,6 +570,32 @@ class TREEWIND_OT_wind_toggle(bpy.types.Operator):
         return {'FINISHED'}
 
 
+class TREEWIND_OT_reset_wind_preview(bpy.types.Operator):
+    bl_idname = "tree_wind.reset_wind_preview"
+    bl_label = "Reset Wind Parameters"
+    bl_description = "Restore the stem, branch, leaf and wind vector defaults for this tree"
+    bl_options = {'UNDO'}
+
+    @classmethod
+    def poll(cls, context):
+        ob = context.active_object
+        if ob is None or ob.type != 'MESH':
+            return False
+        mod = modifier(ob)
+        return usable(mod) if mod is not None else bool(ob.get(VALUES_KEY))
+
+    def execute(self, context):
+        ob = context.active_object
+        mod = modifier(ob)
+        if mod is not None:
+            for name, default, *_ in PARAMS:
+                set_input(ob, mod, name, default)
+            set_input(ob, mod, "Wind", (0.0, 0.0, 0.0))
+        if VALUES_KEY in ob:
+            del ob[VALUES_KEY]
+        return {'FINISHED'}
+
+
 class TREEWIND_OT_wind_preview_remove(bpy.types.Operator):
     bl_idname = "tree_wind.wind_preview_remove"
     bl_label = "Remove Wind Preview"
@@ -577,4 +635,4 @@ class TREEWIND_OT_wind_loop_range(bpy.types.Operator):
 
 
 CLASSES = (TREEWIND_OT_wind_preview, TREEWIND_OT_wind_toggle, TREEWIND_OT_wind_preview_remove,
-           TREEWIND_OT_wind_loop_range)
+           TREEWIND_OT_wind_loop_range, TREEWIND_OT_reset_wind_preview)

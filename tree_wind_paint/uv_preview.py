@@ -20,9 +20,12 @@ import gpu
 import numpy as np
 from bpy.app.handlers import persistent
 from gpu_extras.batch import batch_for_shader
+from mathutils import Vector
+from mathutils.geometry import tessellate_polygon
 
 from . import analysis
 from .colors import CHANNEL_INDEX, TEMP_ATTR, isolated, wind_attribute
+from .ops_autopaint import slot_roles
 from .ops_uv import mesh_arrays, scope_corners
 
 WIRE = (0.05, 0.5, 1.0, 0.9)
@@ -76,15 +79,10 @@ class _Data:
         point = np.full(md.nl, -1, np.int64)
         point[loops] = self.inv
 
-        # faces with every corner shown, as triangle fans
+        # A face can be concave in UV even when the mesh face is convex in 3D.
         whole = (np.bincount(md.loop_poly[loops], minlength=md.npoly) == md.poly_total) & (md.poly_total >= 3)
         start, total = md.poly_start[whole], md.poly_total[whole]
-        fans = []
-        for n in np.unique(total):
-            first_loop = start[total == n]
-            for i in range(1, int(n) - 1):
-                fans.append(np.stack([first_loop, first_loop + i, first_loop + i + 1], axis=1))
-        tris = np.sort(point[np.concatenate(fans)], axis=1) if fans else np.zeros((0, 3), np.int64)
+        tris = _uv_triangles(self.points, point, start, total)
         self.tris = np.ascontiguousarray(_unique_rows(tris, npts), np.int32)
         face_loops = np.where(whole[md.loop_poly])[0]
         a, b = point[face_loops], point[md.loop_next[face_loops]]
@@ -124,6 +122,45 @@ class _Data:
         gpu.state.blend_set('NONE')
 
 
+def _uv_triangles(points, point, start, total):
+    triangles = []
+    for n in np.unique(total):
+        starts = start[total == n]
+        offsets = np.arange(n)
+        # Real trees can have hundreds of thousands of copies of just a few
+        # cards. Bound the temporary indexing, turn and sorting arrays.
+        batch_size = max(1, 32768 // n)
+        for step in range(0, len(starts), batch_size):
+            faces = point[starts[step:step + batch_size, None] + offsets]
+            if n == 3:
+                triangles.append(np.unique(np.sort(faces, axis=1), axis=0))
+                continue
+            # Every copy needs the same diagonals, regardless of its starting
+            # loop or winding. Otherwise opacity accumulates inside one card.
+            rows = np.arange(len(faces))
+            first = np.argmin(faces, axis=1)
+            forward = faces[rows, (first + 1) % n] <= faces[rows, first - 1]
+            indices = first[:, None] + np.where(forward, 1, -1)[:, None] * offsets
+            faces = np.unique(faces[rows[:, None], indices % n], axis=0)
+            poly = points[faces].astype(np.float64)
+            edges = np.roll(poly, -1, axis=1) - poly
+            following = np.roll(edges, -1, axis=1)
+            turns = edges[:, :, 0] * following[:, :, 1] - edges[:, :, 1] * following[:, :, 0]
+            concave = (turns.min(axis=1) < 0) & (turns.max(axis=1) > 0)
+            for face in faces[concave]:
+                outline = [Vector((x, y, 0.0)) for x, y in points[face]]
+                result = tessellate_polygon([outline])
+                if result:
+                    triangles.append(face[np.asarray(result)])
+            convex = faces[~concave]
+            if len(convex):
+                for i in range(1, n - 1):
+                    triangles.append(convex[:, [0, i, i + 1]])
+    if not triangles:
+        return np.empty((0, 3), np.int64)
+    return np.sort(np.concatenate(triangles), axis=1)
+
+
 def _unique_rows(rows, n):
     """Unique rows of an int array with values below n (2 or 3 columns)."""
     if not len(rows):
@@ -138,8 +175,11 @@ def _unique_rows(rows, n):
 
 def _current(context, ob, s):
     me = ob.data
+    # Object/paint mode scope follows the material role, including Auto by name.
+    # A change on the Material datablock need not tag the Mesh for an update.
+    role_key = tuple(map(tuple, slot_roles(ob))) if ob.mode != 'EDIT' else None
     key = (ob.as_pointer(), me.as_pointer(), ob.mode, context.scene.tool_settings.use_uv_select_sync,
-           isolated(me) or s.gradient_channel)
+           isolated(me) or s.gradient_channel, role_key)
     if STATE["dirty"] or STATE["key"] != key:
         start = time.perf_counter()
         if STATE["key"] == key and STATE["data"] is not None and start < STATE["until"]:

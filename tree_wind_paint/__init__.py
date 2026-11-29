@@ -41,18 +41,25 @@ def _on_load(*_args):
     # drawing would stay
     ops_gradient.stop_all()
     ops_uv.stop_all()
+    ui.reset_mesh_cache()
 
 
 def register():
     for cls in CLASSES:
         bpy.utils.register_class(cls)
     props.register()
+    ui.register_pivot()
     translations.register()
     _register_keymaps()
     wind_preview.register()
     uv_preview.register()
     if _on_load not in bpy.app.handlers.load_post:
         bpy.app.handlers.load_post.append(_on_load)
+    if ui.mesh_update not in bpy.app.handlers.depsgraph_update_post:
+        bpy.app.handlers.depsgraph_update_post.append(ui.mesh_update)
+    for handlers in (bpy.app.handlers.undo_post, bpy.app.handlers.redo_post):
+        if ui.reset_mesh_cache not in handlers:
+            handlers.append(ui.reset_mesh_cache)
     preferences.apply_saved_category()
 
 
@@ -61,8 +68,15 @@ def unregister():
     ops_gradient.stop_all()
     ops_uv.stop_all()
     uv_preview.unregister()
+    ui.unregister_pivot()
     if _on_load in bpy.app.handlers.load_post:
         bpy.app.handlers.load_post.remove(_on_load)
+    if ui.mesh_update in bpy.app.handlers.depsgraph_update_post:
+        bpy.app.handlers.depsgraph_update_post.remove(ui.mesh_update)
+    for handlers in (bpy.app.handlers.undo_post, bpy.app.handlers.redo_post):
+        if ui.reset_mesh_cache in handlers:
+            handlers.remove(ui.reset_mesh_cache)
+    ui.reset_mesh_cache()
     try:
         wind_preview.unregister()
     except AttributeError:

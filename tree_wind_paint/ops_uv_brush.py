@@ -23,7 +23,8 @@ import bpy
 import numpy as np
 
 from . import analysis, uv_preview
-from .colors import CHANNEL_INDEX, TEMP_ATTR, blend_values, isolated, preview, wind_attribute
+from .colors import (CHANNEL_INDEX, TEMP_ATTR, blend_values, isolated, preview, read_elements,
+                     srgb_to_linear, wind_attribute)
 from .ops_gradient import (PRESSES, _circle, add_handler, draw_guides, over_window,
                            remove_handler, toggle_off, window_region)
 from .ops_uv import UV_RUNNING, mesh_arrays, scope_corners
@@ -31,11 +32,6 @@ from .props import brush_grey
 from .translations import iface_
 
 RESIZE_STEP = 1.15
-
-
-def _to_linear(c):
-    c = np.asarray(c, np.float64)
-    return np.where(c <= 0.04045, c / 12.92, ((c + 0.055) / 1.055) ** 2.4)
 
 
 def resized(radius, grow):
@@ -82,9 +78,8 @@ class _Stroke:
             if data is None:
                 raise ValueError("No wind colours yet: run Auto Paint")
             count = len(data.data)
-            buf = np.empty(count * 4, np.float32)
-            data.data.foreach_get("color_srgb", buf)
-        rgba = buf.reshape(count, 4).astype(np.float64)
+            srgb = read_elements(data).astype(np.float64)
+            self.rgba = read_elements(data, "color") if self.float_data else srgb.astype(np.float32)
         self.name = name
         if self.edit:
             # the mesh's colour data cannot be written in Edit Mode: the edit mesh takes it
@@ -101,8 +96,7 @@ class _Stroke:
             if self.layer is None or len(self.elems) != count:
                 raise ValueError("The edit mesh does not match the mesh: leave Edit Mode and back")
         n = count
-        self.rgba = rgba   # values at the stroke start, in the stored (sRGB) scale
-        self.orig = (self.rgba[:, :3].mean(axis=1) if self.grey else self.rgba[:, self.channel]).copy()
+        self.orig = (srgb[:, :3].mean(axis=1) if self.grey else srgb[:, self.channel]).copy()
         self.lv = md.loop_vert
         if self.point_domain:
             # a vertex is shared by every face around it: paint it only when
@@ -151,14 +145,15 @@ class _Stroke:
             return
         val = self.orig[idx] + (self.target[idx] - self.orig[idx]) * self.weight[idx]
         uv_preview.push(self.ob, self.grey, self.channel, len(self.orig), idx, val)
+        # Keep other components in their native storage; converting the
+        # complete FLOAT_COLOR buffer through sRGB would also edit them.
+        stored = srgb_to_linear(val) if self.float_data and (self.grey or self.channel < 3) else val
         rgba = self.rgba[idx].copy()
         if self.grey:
-            rgba[:, :3] = val[:, None]
+            rgba[:, :3] = stored[:, None]
         else:
-            rgba[:, self.channel] = val
+            rgba[:, self.channel] = stored
         if self.edit:
-            if self.float_data:
-                rgba[:, :3] = _to_linear(rgba[:, :3])
             layer, elems = self.layer, self.elems
             for i, c in zip(idx.tolist(), rgba.tolist()):
                 elems[i][layer] = c
@@ -166,7 +161,7 @@ class _Stroke:
         else:
             self.rgba[idx] = rgba
             attr = self.ob.data.color_attributes[self.name]
-            attr.data.foreach_set("color_srgb", self.rgba.astype(np.float32).ravel())
+            attr.data.foreach_set("color" if self.float_data else "color_srgb", self.rgba.ravel())
             self.changed.update(idx.tolist())
 
     def flush(self):

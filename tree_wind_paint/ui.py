@@ -1,10 +1,18 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Sidebar panels: 3D View > Tree Wind and UV Editor > Tree Wind."""
 
-import bpy
+from functools import lru_cache
 
-from . import analysis, ops_gradient, ops_uv, wind_preview
+import bmesh
+import bpy
+import numpy as np
+from bpy.app.handlers import persistent
+from bpy_extras.view3d_utils import location_3d_to_region_2d
+from mathutils import Vector
+
+from . import analysis, crown_ao, ops_gradient, ops_uv, wind_preview
 from .colors import ICON, PREVIEW_ATTR, isolated, wind_attribute
+from .ops_autopaint import slot_roles
 from .translations import iface_
 
 ROLE_NAMES = {analysis.LEAF: "Leaves", analysis.BARK: "Bark", analysis.BARE: "Bare Branches"}
@@ -31,6 +39,119 @@ def _mesh(context):
     return ob if ob is not None and ob.type == 'MESH' else None
 
 
+def _edit_face_sizes(bm):
+    # Read the live edit mesh without flushing edits or writing ID data in draw().
+    indices = {v: i for i, v in enumerate(bm.verts)}
+    edges = np.array([(indices[e.verts[0]], indices[e.verts[1]]) for e in bm.edges if e.link_faces],
+                     dtype=np.intp).reshape(-1, 2)
+    first = np.fromiter((indices[f.verts[0]] for f in bm.faces), dtype=np.intp)
+    return analysis.face_island_sizes(len(indices), edges[:, 0], edges[:, 1], first)
+
+
+@lru_cache(maxsize=1)
+def _foliage_only(me, roles, names, edit_mode):
+    if edit_mode:
+        bm = bmesh.from_edit_mesh(me)
+        materials = np.fromiter((f.material_index for f in bm.faces), dtype=np.int32)
+        resolved = analysis.resolve_face_slots(materials, roles, names, lambda: _edit_face_sizes(bm))
+    else:
+        materials = np.empty(len(me.polygons), np.int32)
+        me.polygons.foreach_get("material_index", materials)
+        resolved = analysis.resolve_face_slots(materials, roles, names,
+                                               lambda: analysis.MeshData(me).face_island_sizes())
+    used = {resolved[i] for i in np.unique(np.clip(materials, 0, len(resolved) - 1))}
+    return analysis.LEAF in used and used.isdisjoint(analysis.WOOD)
+
+
+def phase_gap_available(ob):
+    roles, names = slot_roles(ob)
+    return _foliage_only(ob.data, tuple(roles), tuple(names), ob.data.is_editmode)
+
+
+@lru_cache(maxsize=1)
+def _auto_crown_center(me, roles, names, edit_mode):
+    if edit_mode:
+        bm = bmesh.from_edit_mesh(me)
+        slots = np.fromiter((f.material_index for f in bm.faces), dtype=np.int32)
+        resolved = analysis.resolve_face_slots(slots, roles, names, lambda: _edit_face_sizes(bm))
+        leaf = np.asarray(resolved)[np.clip(slots, 0, len(resolved) - 1)] == analysis.LEAF
+        coords = np.asarray([v.co[:] for f, use in zip(bm.faces, leaf) if use for v in f.verts])
+    else:
+        md = analysis.MeshData(me)
+        resolved = analysis.resolve_roles(md, roles, names)
+        leaf = analysis.face_roles(md, resolved) == analysis.LEAF
+        coords = md.co[md.loop_vert[leaf[md.loop_poly]]]
+    if len(coords):
+        center, _ = crown_ao.crown_frame(coords)
+        return Vector(center)
+    return None
+
+
+def crown_pivot_points(context):
+    """World-space automatic and offset positions, only for the active Crown Center mesh."""
+    if context.scene.tree_wind.leaf_ao != 'CROWN_CENTER':
+        return None
+    ob = _mesh(context)
+    if ob is None:
+        return None
+    roles, names = slot_roles(ob)
+    center = _auto_crown_center(ob.data, tuple(roles), tuple(names), ob.data.is_editmode)
+    if center is None:
+        return None
+    return ob.matrix_world @ center, ob.matrix_world @ (center + Vector(ob.tree_wind_crown_offset))
+
+
+def _draw_crown_pivot():
+    ctx = bpy.context
+    space = ctx.space_data
+    if not space.overlay.show_overlays or ctx.region_data is None:
+        return
+    points = crown_pivot_points(ctx)
+    if points is None or not ctx.active_object.visible_get(viewport=space):
+        return
+    origin, pivot = (location_3d_to_region_2d(ctx.region, ctx.region_data, pt) for pt in points)
+    if pivot is None:
+        return
+    scale = ctx.preferences.system.ui_scale
+    x, y = pivot
+    arm = 6 * scale
+    amber, pale = (1.0, 0.55, 0.06, 1.0), (0.85, 0.9, 0.95, 0.9)
+    lines = [([(x-arm, y), (x+arm, y), (x, y-arm), (x, y+arm)], [amber] * 4)]
+    rings = [(ops_gradient._circle(pivot, 10 * scale), amber)]
+    if origin is not None and (origin - pivot).length > 12 * scale:
+        lines.insert(0, ([origin, pivot], [pale, amber]))
+        rings.append((ops_gradient._circle(origin, 3 * scale), pale))
+    ops_gradient.draw_guides(lines, rings)
+
+
+_pivot_handle = None
+
+
+def register_pivot():
+    global _pivot_handle
+    if _pivot_handle is None and not bpy.app.background:
+        _pivot_handle = bpy.types.SpaceView3D.draw_handler_add(_draw_crown_pivot, (), 'WINDOW', 'POST_PIXEL')
+
+
+def unregister_pivot():
+    global _pivot_handle
+    if _pivot_handle is not None:
+        bpy.types.SpaceView3D.draw_handler_remove(_pivot_handle, 'WINDOW')
+        _pivot_handle = None
+
+
+@persistent
+def mesh_update(_scene, depsgraph):
+    if depsgraph.id_type_updated('MESH'):
+        reset_mesh_cache()
+
+
+@persistent
+def reset_mesh_cache(*_args):
+    _foliage_only.cache_clear()
+    _auto_crown_center.cache_clear()
+
+
 def channel_toggles(layout, s, names, chans="RGB"):
     """Channel toggle buttons, each with its channel's icon."""
     grid = layout.grid_flow(row_major=True, columns=len(chans), even_columns=True, align=True)
@@ -46,11 +167,11 @@ def brush_values(layout, s):
     row.prop(s, "brush_value_2", text="")
 
 
-def channel_prop(layout, s, name, ch):
+def channel_prop(layout, s, name, ch, *, slider=False):
     """A setting marked with the icon of the channel it acts on."""
     row = layout.row()
     row.label(text="", icon=ICON[ch])
-    row.prop(s, name)
+    row.prop(s, name, slider=slider)
 
 
 class TREEWIND_PT_main(bpy.types.Panel):
@@ -145,11 +266,21 @@ class TREEWIND_PT_settings(bpy.types.Panel):
         col = self.layout.column(align=True)
         channel_prop(col, s, "flutter_power", 'R')
         channel_prop(col, s, "group_seed", 'G')
+        if phase_gap_available(context.active_object):
+            channel_prop(col, s, "phase_gap", 'G')
         channel_prop(col, s, "bend_power", 'B')
         channel_prop(col, s, "rigid_leafless", 'B')
         channel_prop(col, s, "ao_distance", 'A')
         channel_prop(col, s, "ground_height", 'A')
         channel_prop(col, s, "leaf_ao", 'A')
+        if s.leaf_ao == 'CROWN_CENTER':
+            col.label(text="Crown Pivot Offset", icon=ICON['A'])
+            axes = col.row(align=True)
+            axes.use_property_decorate = False
+            for i, axis in enumerate("XYZ"):
+                axes.prop(context.active_object, "tree_wind_crown_offset", index=i, text=axis, translate=False)
+        if s.leaf_ao != 'NONE':
+            channel_prop(col, s, "leaf_ao_black", 'A', slider=True)
 
 
 class TREEWIND_PT_structure(bpy.types.Panel):
@@ -172,6 +303,21 @@ class TREEWIND_PT_structure(bpy.types.Panel):
         col.prop(s, "min_branch")
 
 
+class TREEWIND_PT_paint_defaults(bpy.types.Panel):
+    bl_space_type = 'VIEW_3D'
+    bl_region_type = 'UI'
+    bl_category = "Tree Wind"
+    bl_parent_id = "TREEWIND_PT_main"
+    bl_label = "Reset Settings"
+    bl_options = {'HIDE_HEADER'}
+    bl_order = 2
+
+    poll = classmethod(_mesh_poll)
+
+    def draw(self, context):
+        self.layout.operator("tree_wind.reset_settings", icon='LOOP_BACK')
+
+
 class TREEWIND_PT_wind_preview(bpy.types.Panel):
     bl_space_type = 'VIEW_3D'
     bl_region_type = 'UI'
@@ -179,6 +325,7 @@ class TREEWIND_PT_wind_preview(bpy.types.Panel):
     bl_parent_id = "TREEWIND_PT_main"
     bl_label = "Wind Preview"
     bl_options = {'DEFAULT_CLOSED'}
+    bl_order = 1
 
     poll = classmethod(_mesh_poll)
 
@@ -201,6 +348,7 @@ class TREEWIND_PT_wind_preview(bpy.types.Panel):
             hint.active = False
             hint.label(text="UNIGINE mesh_base formula")
             hint.label(text="The tree moves only while playing")
+            layout.operator("tree_wind.reset_wind_preview", icon='LOOP_BACK')
             return
         # an operator, not the modifier's own switch: it puts the tree at rest at once
         row = layout.row()
@@ -220,6 +368,7 @@ class TREEWIND_PT_wind_preview(bpy.types.Panel):
                 wind_preview.draw_input(col, mod, name, text=name, translate=False)
             col.separator()
         wind_preview.draw_input(col, mod, "Wind", text="Wind")
+        layout.operator("tree_wind.reset_wind_preview", icon='LOOP_BACK')
         seconds = wind_preview.loop_seconds(mod)
         box = layout.box()
         if seconds is None:
@@ -446,6 +595,7 @@ CLASSES = (
     TREEWIND_PT_settings,
     TREEWIND_PT_structure,
     TREEWIND_PT_wind_preview,
+    TREEWIND_PT_paint_defaults,
     TREEWIND_PT_channels,
     TREEWIND_PT_uv,
     TREEWIND_PT_uv_help,

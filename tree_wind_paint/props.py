@@ -4,8 +4,10 @@
 import math
 
 import bpy
-from bpy.props import BoolProperty, EnumProperty, FloatProperty, IntProperty, PointerProperty
+from bpy.app.handlers import persistent
+from bpy.props import BoolProperty, EnumProperty, FloatProperty, FloatVectorProperty, IntProperty, PointerProperty
 
+from .analysis import DEFAULT_PHASE_GAP
 from .colors import ICON, preview
 
 
@@ -29,6 +31,14 @@ def _uv_preview_redraw(_self, context):
     from . import uv_preview
     uv_preview.redraw(context)
 
+
+def _redraw_pivot(_self, context):
+    wm = getattr(context, "window_manager", None)
+    for window in wm.windows if wm else ():
+        for area in window.screen.areas:
+            if area.type == 'VIEW_3D':
+                area.tag_redraw()
+
 # Enum values are saved in .blend files as numbers: every item has a fixed
 # number that must never change, new items get new numbers.
 ROLE_ITEMS = (
@@ -48,12 +58,23 @@ LEAF_AO_ITEMS = (
     ('NONE', "None", "Alpha 1: no shading on leaves", 1),
     ('RED', "From Red", "The leaf's red channel (flutter: 0 at the stem, 1 at the tip), so "
                         "the leaf is darker toward the branch", 2),
+    ('CROWN_DEPTH', "Crown Depth", "Darken leaves by their distance inside the foliage envelope", 3),
+    ('CROWN_CENTER', "Crown Center", "Darken leaves toward the center of the foliage bounds", 4),
 )
 
 
-def _brush_colors():
+def _get_leaf_ao(settings):
+    stored = settings.get("leaf_ao_store")
+    if stored is not None:
+        return stored
+    if settings.is_property_set("ao_on_leaves"):
+        return 0 if settings.ao_on_leaves else 1  # legacy Baked AO / None
+    return 3  # Crown Depth
+
+
+def _brush_colors(scene):
     """Where vertex paint keeps the brush colours: unified settings or the brush."""
-    ts = bpy.context.tool_settings
+    ts = scene.tool_settings
     vp = ts.vertex_paint if ts else None
     if vp is None:
         return None
@@ -76,14 +97,16 @@ _BLEND_TO_BRUSH = {0: 'MIX', 1: 'ADD', 2: 'MUL'}
 _BRUSH_TO_BLEND = {v: k for k, v in _BLEND_TO_BRUSH.items()}
 
 
-def _vertex_brush():
-    ts = bpy.context.tool_settings
+def _vertex_brush(settings):
+    ts = settings.id_data.tool_settings
     vp = ts.vertex_paint if ts else None
     return vp.brush if vp is not None else None
 
 
 def _get_blend(settings):
-    brush = _vertex_brush()
+    if "pending_blend" in settings:
+        return settings["pending_blend"]
+    brush = _vertex_brush(settings)
     if brush is not None and brush.blend in _BRUSH_TO_BLEND:
         return _BRUSH_TO_BLEND[brush.blend]
     return settings.get("gradient_blend_store", 0)
@@ -91,25 +114,53 @@ def _get_blend(settings):
 
 def _set_blend(settings, value):
     settings["gradient_blend_store"] = value
-    brush = _vertex_brush()
-    if brush is not None:
-        brush.blend = _BLEND_TO_BRUSH[value]
+    brush = _vertex_brush(settings)
+    if brush is None:
+        settings["pending_blend"] = value
+        return
+    brush.blend = _BLEND_TO_BRUSH[value]
+    if "pending_blend" in settings:
+        del settings["pending_blend"]
 
 
-def brush_grey(attr):
+def brush_grey(attr, settings=None):
     """Brush colour as the grey it writes (brush colours are linear)."""
-    target = _brush_colors()
+    if settings is None:
+        settings = bpy.context.scene.tree_wind
+    key = "pending_" + attr
+    if key in settings:
+        return settings[key]
+    target = _brush_colors(settings.id_data)
     if target is None:
         return 0.0
     rgb = getattr(target, attr)
     return min(max(sum(_to_srgb(max(c, 0.0)) for c in rgb) / 3.0, 0.0), 1.0)
 
 
-def set_brush_grey(attr, value):
-    target = _brush_colors()
-    if target is not None:
-        lin = _to_linear(value)
-        setattr(target, attr, (lin, lin, lin))
+def set_brush_grey(settings, attr, value):
+    target = _brush_colors(settings.id_data)
+    key = "pending_" + attr
+    if target is None:
+        settings[key] = value
+        return
+    lin = _to_linear(value)
+    setattr(target, attr, (lin, lin, lin))
+    if key in settings:
+        del settings[key]
+
+
+@persistent
+def _sync_brush(scene, _depsgraph):
+    # Blender allocates VertexPaint lazily on the first switch into paint mode.
+    if scene.tool_settings.vertex_paint is None:
+        return
+    settings = scene.tree_wind
+    for attr in ("color", "secondary_color"):
+        key = "pending_" + attr
+        if key in settings:
+            set_brush_grey(settings, attr, settings[key])
+    if "pending_blend" in settings and _vertex_brush(settings) is not None:
+        _set_blend(settings, settings["pending_blend"])
 
 
 GRADIENT_SCOPE_ITEMS = (
@@ -132,10 +183,10 @@ class TreeWindSettings(bpy.types.PropertyGroup):
         description="Write the alpha channel: ambient occlusion baked with Cycles, darker toward "
                     "the ground (the Crysis convention: A = AO)")
     ao_distance: FloatProperty(
-        name="AO Range", default=0.005, min=0.001, max=1.0, subtype='FACTOR',
+        name="AO Range", default=0.26, min=0.001, max=1.0, subtype='FACTOR',
         description="How far occluders count, as a share of tree height")
     ground_height: FloatProperty(
-        name="Ground Gradient", default=0.3, min=0.0, max=1.0, subtype='FACTOR',
+        name="Ground Gradient", default=0.10, min=0.0, max=1.0, subtype='FACTOR',
         description="Up to this share of tree height the alpha darkens toward the ground "
                     "(0: no ground gradient)")
     # old on/off switch, kept so files that turned it off keep their choice
@@ -143,10 +194,13 @@ class TreeWindSettings(bpy.types.PropertyGroup):
         name="AO on Leaves", default=True, options={'HIDDEN'},
         description="Write the shading into leaves too; off: leaves get alpha 1 (no shading)")
     leaf_ao: EnumProperty(
-        name="Leaf AO", items=LEAF_AO_ITEMS,
-        get=lambda self: self.get("leaf_ao_store", 0 if self.ao_on_leaves else 1),
-        set=lambda self, value: self.__setitem__("leaf_ao_store", value),
+        name="Leaf AO", items=LEAF_AO_ITEMS, default='CROWN_DEPTH',
+        get=_get_leaf_ao,
+        set=lambda self, value: self.__setitem__("leaf_ao_store", value), update=_redraw_pivot,
         description="What the leaves get in the alpha channel")
+    leaf_ao_black: FloatProperty(
+        name="Leaf AO Black Point", default=0.10, min=0.0, max=1.0, subtype='FACTOR',
+        description="Minimum leaf alpha after Auto Paint: lifts black to this value and keeps white at 1")
 
     # Grey values of the vertex paint brush colours, in the stored (sRGB)
     # scale: what lands in the channel. Not stored here, they read and
@@ -154,13 +208,13 @@ class TreeWindSettings(bpy.types.PropertyGroup):
     # keep working with them.
     brush_value: FloatProperty(
         name="Brush Value", min=0.0, max=1.0, subtype='FACTOR',
-        get=lambda self: brush_grey("color"),
-        set=lambda self, value: set_brush_grey("color", value),
+        get=lambda self: brush_grey("color", self),
+        set=lambda self, value: set_brush_grey(self, "color", value),
         description="Value the brush paints into the channel (X swaps it with the second value)")
     brush_value_2: FloatProperty(
         name="Second Value", min=0.0, max=1.0, subtype='FACTOR',
-        get=lambda self: brush_grey("secondary_color"),
-        set=lambda self, value: set_brush_grey("secondary_color", value),
+        get=lambda self: brush_grey("secondary_color", self),
+        set=lambda self, value: set_brush_grey(self, "secondary_color", value),
         description="The second brush value (X swaps the two)")
 
     bend_power: FloatProperty(
@@ -174,13 +228,20 @@ class TreeWindSettings(bpy.types.PropertyGroup):
     group_seed: IntProperty(
         name="Phase Seed", default=0, min=0,
         description="Shuffles the green values")
+    phase_gap: FloatProperty(
+        name="Phase Link Distance", default=DEFAULT_PHASE_GAP, min=0.0, soft_max=0.1,
+        precision=4, step=0.1,
+        description="Shown only when faces use Leaves and none use Bark or Bare Branches. "
+                    "On trees, leaves inherit G from their branch.\n"
+                    "On foliage-only meshes, vertices within this distance share G (local Blender units). "
+                    "Zero links only coincident vertices")
     flutter_power: FloatProperty(
         name="Flutter Curve", default=3.0, min=0.2, max=16.0,
         description="Steepness of the red gradient from the leaf stem to its tip")
     fork_ratio: FloatProperty(
         name="Fork Ratio", default=0.5, min=0.0, max=1.0, subtype='FACTOR',
         description="The trunk ends at the first branch at least this long compared to "
-                    "the rest of the trunk; 0 keeps the whole longest path as trunk")
+                    "the rest of the trunk. Set to 0 to keep the trunk through the fork")
     fork_angle: FloatProperty(
         name="Fork Max Angle", default=math.radians(40.0), min=0.0, max=math.radians(90.0),
         subtype='ANGLE',
@@ -263,11 +324,19 @@ CLASSES = (TreeWindSettings,)
 
 def register():
     bpy.types.Scene.tree_wind = PointerProperty(type=TreeWindSettings)
+    bpy.types.Object.tree_wind_crown_offset = FloatVectorProperty(
+        name="Crown Pivot Offset", size=3, subtype='TRANSLATION', unit='LENGTH',
+        default=(0, 0, 0), precision=3, update=_redraw_pivot,
+        description="Move this object's AO pivot from the automatic foliage center along its local axes. "
+                    "Use Auto Paint to apply the shading")
+    bpy.app.handlers.depsgraph_update_post.append(_sync_brush)
     bpy.types.Material.tree_wind_role = EnumProperty(
         name="Wind Role", items=ROLE_ITEMS, default='AUTO',
         description="What these faces are for wind painting")
 
 
 def unregister():
+    bpy.app.handlers.depsgraph_update_post.remove(_sync_brush)
     del bpy.types.Material.tree_wind_role
+    del bpy.types.Object.tree_wind_crown_offset
     del bpy.types.Scene.tree_wind

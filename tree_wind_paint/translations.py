@@ -21,9 +21,15 @@ def iface_(text):
 
 
 ru_RU = {
+    ("*", "Cycles cancelled the AO bake"): "Cycles отменил запекание AO",
     # --- panels -------------------------------------------------------------
     ("*", "Tree Wind"): "Ветер дерева",
     ("*", "Tree Structure"): "Структура дерева",
+    (_OP, "Reset Settings"): "Сбросить настройки",
+    ("*", "Restore the Auto Paint and Tree Structure defaults for this scene. "
+          "Use Auto Paint to apply them to a mesh"):
+        "Вернуть настройки автопокраски и структуры дерева по умолчанию для этой сцены. "
+        "Чтобы применить их к мешу, запустите автопокраску",
     ("*", "Manual Paint by Channel"): "Ручное рисование по каналам",
     ("*", "Paint by UV"): "Красить по UV",
     ("*", "Select a tree mesh"): "Выберите меш дерева",
@@ -178,6 +184,10 @@ ru_RU = {
         "Двигается ли это дерево от ветра, пока играет таймлайн, и в рендере",
     ("*", "Wind Preview"): "Предпросмотр ветра",
     (_OP, "Wind Preview"): "Предпросмотр ветра",
+    (_OP, "Reset Wind Parameters"): "Сбросить параметры ветра",
+    ("*", "Restore the stem, branch, leaf and wind vector defaults for this tree"):
+        "Вернуть параметры движения ствола, ветвей, листьев и вектор ветра "
+        "по умолчанию для выбранного дерева",
     ("*", "Play the tree's wind in the viewport as UNIGINE moves it, from its wind colours; "
           "press again to stop. The tree moves only while the timeline plays, so exports "
           "always get it at rest"):
@@ -209,6 +219,20 @@ ru_RU = {
     ("*", "Leaf AO"): "AO листьев",
     ("*", "What the leaves get in the alpha channel"): "Что листья получают в альфа-канал",
     ("*", "Baked AO"): "Запечённый AO",
+    ("*", "Crown Depth"): "Глубина кроны",
+    ("*", "Darken leaves by their distance inside the foliage envelope"):
+        "Чем глубже лист под внешней поверхностью кроны, тем он темнее",
+    ("*", "Crown Center"): "К центру кроны",
+    ("*", "Crown Pivot Offset"): "Смещение пивота кроны",
+    ("*", "Move this object's AO pivot from the automatic foliage center along its local axes. "
+          "Use Auto Paint to apply the shading"):
+        "Сдвигает пивот AO от автоматического центра листвы по локальным осям объекта. "
+        "Чтобы применить затенение, запустите автопокраску",
+    ("*", "Darken leaves toward the center of the foliage bounds"):
+        "Затемнять листья к центру кроны с учётом её ширины и высоты",
+    ("*", "Leaf AO Black Point"): "Точка чёрного AO листьев",
+    ("*", "Minimum leaf alpha after Auto Paint: lifts black to this value and keeps white at 1"):
+        "Минимальная альфа листвы после автопокраски. Чёрный поднимается до этого значения, белый остаётся белым",
     ("*", "The baked ambient occlusion, as on the bark"): "Запечённое затенение, как на коре",
     ("*", "Alpha 1: no shading on leaves"): "Альфа 1: без затенения листьев",
     ("*", "From Red"): "Из красного",
@@ -281,15 +305,24 @@ ru_RU = {
         "Ветки без листьев (ни на них, ни на том, что на них растёт) не получают синего "
         "градиента: у них синий точки, откуда они растут (на стволе — 0)",
     ("*", "Phase Seed"): "Сид фазы",
+    ("*", "Phase Link Distance"): "Дистанция связи для фазы",
+    ("*", "Shown only when faces use Leaves and none use Bark or Bare Branches. "
+          "On trees, leaves inherit G from their branch.\n"
+          "On foliage-only meshes, vertices within this distance share G (local Blender units). "
+          "Zero links only coincident vertices"):
+        "Поле видно только при наличии граней с ролью «Листья» и отсутствии граней с ролью "
+        "«Кора» или «Голые ветки». На дереве листья наследуют фазу G своей ветви.\n"
+        "У листвы без коры вершины в пределах указанного расстояния получают общую фазу G. "
+        "Расстояние задано в локальных единицах Blender. При нуле вершины должны точно совпадать",
     ("*", "Shuffles the green values"): "Перемешивает значения зелёного",
     ("*", "Flutter Curve"): "Кривая дрожания",
     ("*", "Steepness of the red gradient from the leaf stem to its tip"):
         "Крутизна красного градиента от черенка листа к кончику",
     ("*", "Fork Ratio"): "Порог развилки",
     ("*", "The trunk ends at the first branch at least this long compared to "
-          "the rest of the trunk; 0 keeps the whole longest path as trunk"):
+          "the rest of the trunk. Set to 0 to keep the trunk through the fork"):
         "Ствол заканчивается на первой ветке, длина которой не меньше этой доли от "
-        "оставшегося ствола; 0 — стволом считается весь самый длинный путь",
+        "оставшегося ствола. При 0 ствол продолжается за развилкой",
     ("*", "Fork Max Angle"): "Макс. угол развилки",
     ("*", "Only a branch growing upward within this angle of vertical can split "
           "the trunk; a long branch going sideways (pines, firs) is just a branch"):
@@ -367,8 +400,10 @@ ru_RU = {
         "Покрашено {:s}: веток {:d} (сучьев {:d}), листьев {:d}, {:.2f} с",
     ("*", "{:d} branches ({:d} limbs, {:d} levels), {:d} leaves; shown in attribute TWP_Branches"):
         "Веток {:d} (сучьев {:d}, уровней {:d}), листьев {:d}; показано в атрибуте TWP_Branches",
-    ("*", "No bark faces: set the bark material role"):
-        "Нет граней коры: укажите роль материала коры",
+    ("*", "No paintable faces: assign a Leaves or Bark material role"):
+        "Нет граней для покраски. Назначьте материалу роль «Листья» или «Кора»",
+    ("*", "{:d} foliage islands in {:d} phase groups"):
+        "Островков листвы: {:d}, групп фазы: {:d}",
     ("*", "Attribute \"{:s}\" is gone: give the wind colours that name again, or Cancel"):
         "Атрибут «{:s}» пропал: верни цветам ветра это имя или нажми «Отмена»",
     ("*", "No wind colours yet: run Auto Paint"): "Цветов ветра ещё нет: запустите автопокраску",
