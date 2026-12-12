@@ -65,7 +65,7 @@ class TREEWIND_AddonPreferences(bpy.types.AddonPreferences):
         col.label(text="TWP_* colour attributes are helpers: turn on R G B (or Show Wind "
                        "Colors) before export")
         col.label(text="The wind preview moves the tree only while the timeline plays")
-        col.label(text="Alembic and USD export as rendered: turn off Wind on this tree for them")
+        col.label(text="Unpin and stop wind before exporting a static tree")
 
 
 CLASSES = (TREEWIND_AddonPreferences,)

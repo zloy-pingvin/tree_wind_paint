@@ -11,6 +11,7 @@ share of its height.
 """
 
 import hashlib
+from itertools import chain
 import os
 
 import bpy
@@ -20,7 +21,7 @@ from mathutils.bvhtree import BVHTree
 from mathutils.interpolate import poly_3d_calc
 
 from . import analysis, wind_preview
-from .colors import set_active
+from .colors import drop_helper, loop_verts, read_elements, set_active
 from .translations import iface_
 
 TMP = "TWP_AO"
@@ -94,16 +95,10 @@ def _bake(context, ob, distance, plain=False):
             if 'FINISHED' not in result:
                 raise RuntimeError(iface_("Cycles cancelled the AO bake"))
         # linear: AO is a fraction of open sky, not a colour to display
-        attr = me.color_attributes[tmp_name]
-        buf = np.empty(len(attr.data) * 4, np.float32)
-        attr.data.foreach_get("color", buf)
-        ao = buf.reshape(-1, 4)[:, 0].copy()
+        ao = read_elements(me.color_attributes[tmp_name], "color")[:, 0]
     finally:
-        tmp = me.color_attributes.get(tmp_name)
-        if tmp is not None:
-            me.color_attributes.remove(tmp)
-        if saved["color"] in me.color_attributes:
-            set_active(me, saved["color"])
+        drop_helper(me, tmp_name)
+        set_active(me, saved["color"])
         world.light_settings.distance = saved_distance
         scene.cycles.samples = saved_samples
         view_layer.material_override = saved_override
@@ -174,8 +169,7 @@ class _Parts:
         self.island_face = np.where(wood_f, tree.island[lv[md.poly_start]], -1)
         size = np.bincount(lab[wood_f], minlength=md.npoly)
         # every vertex goes to the biggest part among its faces
-        wl = wood_f[lp]
-        cv, cp = lv[wl], self.face[lp[wl]]
+        cv, cp = lv[keep], self.face[lp[keep]]
         o = np.lexsort((size[cp], cv))[::-1]
         uv, first = np.unique(cv[o], return_index=True)
         self.vert = np.full(md.nv, -1, np.int64)
@@ -224,9 +218,9 @@ def clean_contacts(md, tree, parts, ao, reach):
     the trunk by a vertex keeps the shade of its fork.
     """
     part = tree.island
-    bark = np.where(part >= 0)[0]
+    bark = np.flatnonzero(part >= 0)
     co = md.co
-    wood = np.where(parts.island_face >= 0)[0]
+    wood = np.flatnonzero(parts.island_face >= 0)
     starts = md.poly_start[wood].tolist()
     totals = md.poly_total[wood].tolist()
     lv_list = md.loop_vert.tolist()
@@ -287,7 +281,7 @@ def match_joints(md, tree, parts, ao):
     ao = ao.copy()
     part = parts.vert
     radius = max(JOINT_BLEND * tree.height, 1e-6)
-    wood = np.where(parts.face >= 0)[0]
+    wood = np.flatnonzero(parts.face >= 0)
     wood_part = parts.face[wood]
     co_list = md.co.tolist()
     lv_list = md.loop_vert.tolist()
@@ -305,7 +299,7 @@ def match_joints(md, tree, parts, ao):
     bvhs = {}
     for parent, child, m in parts.joints:
         if parent not in bvhs:
-            polys = [wood_polys[i] for i in np.where(wood_part == parent)[0].tolist()]
+            polys = [wood_polys[i] for i in np.flatnonzero(wood_part == parent).tolist()]
             bvhs[parent] = (BVHTree.FromPolygons(co_list, polys, all_triangles=False), polys)
         bvh, polys = bvhs[parent]
         lo, hi = np.searchsorted(v_part, [child, child + 1])
@@ -370,8 +364,10 @@ def _sample(ao, co, corners, point):
     return float(sum(wt * ao[x] for wt, x in zip(weights, corners)))
 
 
-def _socket_value(sock):
-    value = getattr(sock, "default_value", None)
+def _property_value(value):
+    """Snapshot Blender's array properties for the bake cache key."""
+    if isinstance(value, str):
+        return value
     try:
         return tuple(value)
     except TypeError:
@@ -391,12 +387,7 @@ def _simple_props(struct, items, refs=False):
         if prop.identifier in _UI_PROPS:
             continue
         if prop.type in {'ENUM', 'BOOLEAN', 'INT', 'FLOAT', 'STRING'} and not prop.is_readonly:
-            value = getattr(struct, prop.identifier, None)
-            try:
-                value = tuple(value)
-            except TypeError:
-                pass
-            items.append((prop.identifier, value))
+            items.append((prop.identifier, _property_value(getattr(struct, prop.identifier, None))))
         elif refs and prop.type == 'POINTER':
             target = getattr(struct, prop.identifier, None)
             if isinstance(target, bpy.types.ID):
@@ -409,16 +400,10 @@ def _simple_props(struct, items, refs=False):
 
 def _mesh_key(me):
     """Geometry of a mesh another object's modifier reads."""
-    co = np.empty(len(me.vertices) * 3, np.float32)
-    me.vertices.foreach_get("co", co)
-    lv = np.empty(len(me.loops), np.int32)
-    me.loops.foreach_get("vertex_index", lv)
-    return hashlib.blake2b(co.tobytes() + lv.tobytes(), digest_size=16).hexdigest()
-
-
-def _packed_hash(packed):
-    """Hash of a packed file's bytes (a few tens of ms even for a 4K texture)."""
-    return hashlib.blake2b(packed.data, digest_size=16).hexdigest()
+    co = analysis.mesh_array(me.vertices, "co", np.float32, 3)
+    h = hashlib.blake2b(co, digest_size=16)
+    h.update(loop_verts(me))
+    return h.hexdigest()
 
 
 def _image_items(image, items):
@@ -430,10 +415,10 @@ def _image_items(image, items):
         # painted and not saved (or made in Blender): only the pixels tell
         pixels = np.empty(len(image.pixels), np.float32)
         image.pixels.foreach_get(pixels)
-        items.append(hashlib.blake2b(pixels.tobytes(), digest_size=16).hexdigest())
+        items.append(hashlib.blake2b(pixels, digest_size=16).hexdigest())
     elif image.packed_file is not None:
         # a repacked texture may keep its size: the bytes tell
-        items.append(_packed_hash(image.packed_file))
+        items.append(hashlib.blake2b(image.packed_file.data, digest_size=16).hexdigest())
     else:
         path = bpy.path.abspath(image.filepath, library=image.library)
         try:
@@ -472,8 +457,8 @@ def _node_tree_items(tree, items, seen, mesh_attributes):
                 _simple_props(curve, items)
                 items.append([(tuple(p.location), p.handle_type) for p in curve.points])
         # RGB, Value and the like keep their value on the output
-        for sock in list(node.inputs) + list(node.outputs):
-            items.append((sock.identifier, _socket_value(sock)))
+        for sock in chain(node.inputs, node.outputs):
+            items.append((sock.identifier, _property_value(getattr(sock, "default_value", None))))
         group = getattr(node, "node_tree", None)
         if group is not None:
             items.append((group.name, group.library.filepath if group.library else None))
@@ -488,18 +473,16 @@ def _node_inputs(mod):
     if mod.node_group is None:
         return None
     out = []
-    for name in wind_preview.input_ids(mod):
+    for socket in mod.node_group.interface.items_tree:
+        if socket.item_type != 'SOCKET' or socket.in_out != 'INPUT':
+            continue
         try:
-            value = wind_preview.get_input(mod, name)
+            value = wind_preview.get_input(mod, socket)
         except (KeyError, AttributeError, TypeError):
             continue   # sockets without a value (geometry)
         if isinstance(value, bpy.types.ID):
             value = value.name
-        try:
-            value = tuple(value)
-        except TypeError:
-            pass
-        out.append((name, repr(value)))
+        out.append((socket.identifier, socket.name, repr(_property_value(value))))
     return out
 
 
@@ -521,10 +504,7 @@ def _hash_shader_attributes(h, me, names):
                 continue
             dtype = {"FLOAT": np.float32, "INT": np.int32, "BOOLEAN": np.bool_}.get(prop.type)
             if dtype is not None:
-                width = max(1, prop.array_length)
-                values = np.empty(len(attr.data) * width, dtype=dtype)
-                attr.data.foreach_get(field, values)
-                h.update(values.tobytes())
+                h.update(analysis.mesh_array(attr.data, field, dtype, max(1, prop.array_length)))
             else:
                 h.update(repr([getattr(item, field) for item in attr.data]).encode())
             break
@@ -539,9 +519,7 @@ def _bake_key(context, ob, md, distance_share, height=None):
     h.update(md.checksum().encode())
     for layer in me.uv_layers:
         h.update(layer.name.encode())
-        uv = np.empty(len(layer.data) * 2, np.float32)
-        layer.data.foreach_get("uv", uv)
-        h.update(uv.tobytes())
+        h.update(analysis.mesh_array(layer.data, "uv", np.float32, 2))
     # the map textures read when a node names none
     render_uv = next((layer.name for layer in me.uv_layers if layer.active_render), None)
     h.update(repr(render_uv).encode())
@@ -554,10 +532,9 @@ def _bake_key(context, ob, md, distance_share, height=None):
     if mods or me.shape_keys is not None:
         with wind_preview.suspended(ob):
             evaluated = ob.evaluated_get(context.evaluated_depsgraph_get()).data
-            co = np.empty(len(evaluated.vertices) * 3, np.float32)
-            evaluated.vertices.foreach_get("co", co)
+            co = analysis.mesh_array(evaluated.vertices, "co", np.float32, 3)
             npoly = len(evaluated.polygons)
-        h.update(co.tobytes())
+        h.update(co)
         h.update(np.int64(npoly).tobytes())
         # the bake renders: the modifiers' render settings (show_render, render
         # levels...) count, which the viewport geometry above does not show

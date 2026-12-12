@@ -20,28 +20,21 @@ import numpy as np
 from bpy.props import EnumProperty, FloatProperty, FloatVectorProperty
 
 from . import analysis
-from .colors import (CHANNEL_INDEX, ICON, TEMP_ATTR, ObjectMode, blend_values, isolated,
-                     paint_mask, preview, read_corners, write_channels, write_corners,
+from .colors import (CHANNEL_INDEX, TEMP_ATTR, object_mode, blend_values, isolated,
+                     paint_grey, paint_mask, preview, read_corners, write_corners,
                      wind_attribute)
 from .ops_gradient import (PRESSES, _circle, add_handler, draw_guides, over_window,
                            remove_handler, toggle_off, window_region)
 from .ops_autopaint import slot_roles
-from .props import GRADIENT_SCOPE_ITEMS, brush_grey
+from .props import GRADIENT_BLEND_ITEMS, GRADIENT_CHANNEL_ITEMS, GRADIENT_SCOPE_ITEMS, brush_grey
 from .translations import iface_
 
 
-def _target(me, channels):
-    """(attribute, channels to write); the grey copy while a channel is isolated."""
-    iso = isolated(me)
-    if iso:
-        return me.color_attributes[TEMP_ATTR], ['R', 'G', 'B']
-    return wind_attribute(me, create=True), channels
-
-
-def _hidden(me):
-    hide = np.zeros(len(me.polygons), bool)
-    me.polygons.foreach_get("hide", hide)
-    return hide
+def uv_target(me, settings):
+    """The brush and its preview read the same channel, including isolation."""
+    if isolated(me):
+        return me.color_attributes[TEMP_ATTR], True, 0
+    return wind_attribute(me), False, CHANNEL_INDEX[settings.gradient_channel]
 
 
 @contextmanager
@@ -81,58 +74,61 @@ class TREEWIND_OT_uv_copy(bpy.types.Operator):
         ob = context.active_object
         me = ob.data
         mode = ob.mode
+        grey = isolated(me)
         channels = context.scene.tree_wind.uv_channels()
-        if not channels and not isolated(me):
+        if not channels and not grey:
             self.report({'WARNING'}, iface_("No channels selected"))
             return {'CANCELLED'}
         if mode not in {'EDIT', 'VERTEX_PAINT'} or (mode == 'VERTEX_PAINT' and not me.use_paint_mask):
             self.report({'ERROR'}, iface_("Select the painted leaf: Edit Mode, or Vertex Paint with "
                                    "face selection masking"))
             return {'CANCELLED'}
-        with ObjectMode(ob):
+        with object_mode(ob):
             uv = analysis.read_uv(me)
             if uv is None:
                 self.report({'ERROR'}, iface_("The mesh has no UV map"))
                 return {'CANCELLED'}
             md = analysis.MeshData(me)
-            visible = ~_hidden(me)
+            visible = ~analysis.mesh_array(me.polygons, "hide", bool)
             sel = md.poly_select & visible
             if not sel.any():
                 self.report({'ERROR'}, iface_("Nothing selected: select the painted leaf"))
                 return {'CANCELLED'}
-            attr, channels = _target(me, channels)
-            rgba = read_corners(me, attr)
             # a copy is the same UV point in the same material: two cards of
             # different materials may share UVs and must not mix
-            pairs = np.stack([md.poly_mat[md.loop_poly], analysis.uv_keys(uv)], axis=1)
-            _u, group = np.unique(pairs, axis=0, return_inverse=True)
-            group = group.ravel()
+            group, ngroup = analysis.card_keys(md, uv)
             src = sel[md.loop_poly]
-            ngroup = len(_u)
-            cnt = np.bincount(group[src], minlength=ngroup)
-            mean = np.stack([np.bincount(group[src], weights=rgba[src, k], minlength=ngroup)
-                             / np.maximum(cnt, 1) for k in range(4)], axis=1)
+            source_groups = group[src]
+            cnt = np.bincount(source_groups, minlength=ngroup)
             # only shown faces
             hit = ~src & visible[md.loop_poly] & (cnt[group] > 0)
             if not hit.any():
                 self.report({'WARNING'}, iface_("No other faces share these UV points"))
                 return {'CANCELLED'}
-            values = np.zeros((md.nl, 4))
-            values[hit] = mean[group[hit]]
-            write_channels(me, attr, values, channels, hit)
+            if grey:
+                attr = me.color_attributes[TEMP_ATTR]
+                channels = ['R', 'G', 'B']
+            else:
+                attr = wind_attribute(me, create=True)
+            rgba = read_corners(me, attr)
+            targets = group[hit]
+            for ch in channels:
+                k = CHANNEL_INDEX[ch]
+                sums = np.bincount(source_groups, weights=rgba[src, k], minlength=ngroup)
+                rgba[hit, k] = sums[targets] / cnt[targets]
+            write_corners(me, attr, rgba, hit)
             faces = np.unique(md.loop_poly[hit])
         self.report({'INFO'}, iface_("Copied {:s} to {:d} faces").format("".join(channels), len(faces)))
         preview(context)
         return {'FINISHED'}
 
 
-def _faces_under(uv, md, faces, point):
-    """Faces (of the given ones) whose UV polygon contains point.
+def _faces_under(uv, md, loops, point):
+    """Shown faces whose UV polygon contains point.
 
     Even-odd rule over the polygon's edges, so concave faces work too (a fan
     of triangles from one corner covers space outside a concave outline).
     """
-    loops = np.where(np.isin(md.loop_poly, faces))[0]
     a = uv[loops]
     b = uv[md.loop_next[loops]]
     px, py = float(point[0]), float(point[1])
@@ -143,13 +139,11 @@ def _faces_under(uv, md, faces, point):
     x = a[:, 0] + (py - a[:, 1]) * (b[:, 0] - a[:, 0]) / dy
     crossing = straddle & (x > px)
     count = np.bincount(md.loop_poly[loops][crossing], minlength=md.npoly)
-    hit = np.zeros(md.npoly, bool)
-    hit[faces] = (count[faces] % 2) == 1
-    return np.where(hit)[0]
+    return np.flatnonzero(count % 2)
 
 
-# The UV gradient that is waiting for or doing a drag: the panel shows its
-# button pressed. A new start makes the running one stop (by token).
+# The brush and gradient share the UV editor. Starting one retires the
+# previous tool's token, even before its next modal event.
 UV_RUNNING = {"mode": None, "token": 0}
 
 
@@ -168,7 +162,7 @@ def scope_corners(context, ob, me, md, uv, scope, point, mode=None):
     no hidden faces. The mesh arrays (md, uv) must be current; mode is the
     object's mode when the tool started (default: its mode now)."""
     mode = mode or ob.mode
-    visible = ~_hidden(me)
+    visible = ~analysis.mesh_array(me.polygons, "hide", bool)
     fr = None
     if mode != 'EDIT' or scope == 'CARD':   # not for all the faces Edit Mode shows: a pass saved
         roles, names = slot_roles(ob)
@@ -179,13 +173,12 @@ def scope_corners(context, ob, me, md, uv, scope, point, mode=None):
         shown = visible
     else:
         shown = visible & (fr == analysis.LEAF)
-    faces = np.where(shown)[0]
-    if not len(faces):
+    if not shown.any():
         return None
     if scope == 'CARD':
-        under = _faces_under(uv, md, faces, point)
+        loops = np.flatnonzero(shown[md.loop_poly])
+        under = _faces_under(uv, md, loops, point)
         if not len(under):
-            loops = np.where(shown[md.loop_poly])[0]
             near = loops[np.argmin(((uv[loops] - np.asarray(point)) ** 2).sum(1))]
             under = np.array([md.loop_poly[near]])
         # Bark and leaves share UV space: where they overlap the leaf
@@ -196,14 +189,13 @@ def scope_corners(context, ob, me, md, uv, scope, point, mode=None):
         under = under[md.poly_mat[under] == md.poly_mat[pick]]
         # UV islands where copies of a card merge: faces are linked
         # through the UV points their corners share.
-        loops = np.where(shown[md.loop_poly])[0]
-        _k, kinv = np.unique(analysis.uv_keys(uv[loops]), return_inverse=True)
-        lab = analysis.components(md.npoly + len(_k), md.loop_poly[loops], md.npoly + kinv.ravel())
-        labels = np.unique(lab[under])
-        shown = shown & np.isin(lab[:md.npoly], labels)
+        loops = np.flatnonzero(shown[md.loop_poly])
+        keys, inverse = np.unique(analysis.uv_keys(uv[loops]), return_inverse=True)
+        lab = analysis.components(md.npoly + len(keys), md.loop_poly[loops], md.npoly + inverse.ravel())
+        shown &= np.isin(lab[:md.npoly], lab[under])
     mask = shown[md.loop_poly]
     if mode == 'VERTEX_PAINT':
-        mask &= paint_mask(me, md.nl)[1]
+        mask &= paint_mask(me)[1]
     return mask
 
 
@@ -211,7 +203,7 @@ def apply_uv_gradient(context, ob, start, end, mode, channel, power, v_from, v_t
     """Returns (faces painted, error message or None)."""
     me = ob.data
     ob_mode = ob.mode
-    with ObjectMode(ob):
+    with object_mode(ob):
         uv = analysis.read_uv(me)
         if uv is None:
             return 0, "The mesh has no UV map"
@@ -234,19 +226,53 @@ def apply_uv_gradient(context, ob, start, end, mode, channel, power, v_from, v_t
         # While a channel is being painted everything goes into its grey copy,
         # whatever channel the UV editor shows: Cancel must drop it all.
         if isolated(me):
-            attr = me.color_attributes[TEMP_ATTR]
-            rgba = read_corners(me, attr).copy()
-            new = np.clip(blend_values(rgba[:, :3].mean(axis=1), values, blend), 0.0, 1.0)
-            rgba[mask, :3] = new[mask, None]
-            write_corners(me, attr, rgba, mask)
+            paint_grey(me, values, blend, mask)
         else:
             attr = wind_attribute(me, create=True)
-            old = read_corners(me, attr)[:, CHANNEL_INDEX[channel]]
-            write_channels(me, attr, np.clip(blend_values(old, values, blend), 0.0, 1.0), [channel], mask)
+            rgba = read_corners(me, attr)
+            k = CHANNEL_INDEX[channel]
+            rgba[:, k] = np.clip(blend_values(rgba[:, k], values, blend), 0.0, 1.0)
+            write_corners(me, attr, rgba, mask)
         return len(np.unique(md.loop_poly[mask])), None
 
 
-class TREEWIND_OT_uv_gradient(bpy.types.Operator):
+class UVTool:
+    """Shared modal lifecycle for the UV brush and gradient."""
+
+    @classmethod
+    def poll(cls, context):
+        ob = context.active_object
+        return ob is not None and ob.type == 'MESH'
+
+    def invoke(self, context, event):
+        if toggle_off(context, UV_RUNNING, bpy.types.SpaceImageEditor, self.mode):
+            return {'CANCELLED'}
+        area = context.area
+        region = window_region(area) if area and area.type == 'IMAGE_EDITOR' else None
+        if region is None:
+            self.report({'ERROR'}, iface_("Run it from the UV editor"))
+            return {'CANCELLED'}
+        self._area = area
+        self._region = region
+        self._start(context)
+        UV_RUNNING["token"] += 1
+        UV_RUNNING["mode"] = self.mode
+        self._token = UV_RUNNING["token"]
+        add_handler(bpy.types.SpaceImageEditor, self._token, self._draw)
+        context.window_manager.modal_handler_add(self)
+        self._status(context)
+        area.tag_redraw()
+        return {'RUNNING_MODAL'}
+
+    def _cleanup(self, context):
+        remove_handler(bpy.types.SpaceImageEditor, self._token)
+        if UV_RUNNING["token"] == self._token:
+            UV_RUNNING["mode"] = None
+            context.workspace.status_text_set(None)
+        self._area.tag_redraw()
+
+
+class TREEWIND_OT_uv_gradient(UVTool, bpy.types.Operator):
     bl_idname = "tree_wind.uv_gradient"
     bl_label = "UV Gradient"
     bl_description = ("Drag across a card in the UV editor: the channel goes from the brush value "
@@ -259,48 +285,16 @@ class TREEWIND_OT_uv_gradient(bpy.types.Operator):
         name="Mode",
         items=(('LINEAR', "Linear", "Along the line", 0),
                ('RADIAL', "Radial", "Out from the start point, inside a circle", 1)))
-    channel: EnumProperty(
-        name="Channel", default='R',
-        items=(('R', "R", "Leaf flutter", ICON['R'], 0),
-               ('G', "G", "Time offset", ICON['G'], 1),
-               ('B', "B", "Branch bend", ICON['B'], 2),
-               ('A', "A", "Ambient occlusion", ICON['A'], 3)))
+    channel: EnumProperty(name="Channel", default='R', items=GRADIENT_CHANNEL_ITEMS)
     power: FloatProperty(name="Curve", default=1.0, min=0.2, max=16.0)
     value_from: FloatProperty(name="Start Value", default=0.0, min=0.0, max=1.0, subtype='FACTOR')
     value_to: FloatProperty(name="End Value", default=1.0, min=0.0, max=1.0, subtype='FACTOR')
-    blend: EnumProperty(
-        name="Blend",
-        items=(('REPLACE', "Replace", "", 0), ('ADD', "Add", "", 1), ('MULTIPLY', "Multiply", "", 2)))
+    blend: EnumProperty(name="Blend", items=GRADIENT_BLEND_ITEMS)
     scope: EnumProperty(name="Scope", items=GRADIENT_SCOPE_ITEMS, default='CARD')
 
-    @classmethod
-    def poll(cls, context):
-        ob = context.active_object
-        return ob is not None and ob.type == 'MESH'
-
-    def invoke(self, context, event):
-        if toggle_off(UV_RUNNING, bpy.types.SpaceImageEditor, self.mode):
-            for area in context.screen.areas:
-                area.tag_redraw()
-            context.workspace.status_text_set(None)
-            return {'CANCELLED'}
-        area = context.area
-        region = window_region(area) if area and area.type == 'IMAGE_EDITOR' else None
-        if region is None:
-            self.report({'ERROR'}, iface_("Run it from the UV editor"))
-            return {'CANCELLED'}
+    def _start(self, context):
         self._take_settings(context)
-        self._area = area
-        self._region = region
         self._a = self._b = None
-        UV_RUNNING["token"] += 1
-        UV_RUNNING["mode"] = self.mode
-        self._token = UV_RUNNING["token"]
-        add_handler(bpy.types.SpaceImageEditor, self._token, self._draw)
-        context.window_manager.modal_handler_add(self)
-        self._status(context)
-        area.tag_redraw()
-        return {'RUNNING_MODAL'}
 
     def _take_settings(self, context):
         # again at the start of the drag: X / Ctrl+X still work while the tool waits
@@ -327,7 +321,7 @@ class TREEWIND_OT_uv_gradient(bpy.types.Operator):
         c1 = (self.value_to,) * 3 + (1.0,)
         segs = [([a, self._b], [c0, c1])]
         if self.mode == 'RADIAL':
-            r = math.hypot(self._b[0] - a[0], self._b[1] - a[1])
+            r = math.dist(self._b, a)
             strips = [(_circle(a, 4.0), c0), (_circle(a, r), c1)]
         else:
             strips = [(_circle(a, 4.0), c0), (_circle(self._b, 4.0), c1)]
@@ -336,13 +330,6 @@ class TREEWIND_OT_uv_gradient(bpy.types.Operator):
     def _start_px(self):
         # the start is kept in UV space: the view may be panned or zoomed while dragging
         return tuple(self._region.view2d.view_to_region(*self._a, clip=False))
-
-    def _cleanup(self, context):
-        remove_handler(bpy.types.SpaceImageEditor, self._token)
-        if UV_RUNNING["token"] == self._token:
-            UV_RUNNING["mode"] = None
-            context.workspace.status_text_set(None)
-        self._area.tag_redraw()
 
     def modal(self, context, event):
         region = self._region

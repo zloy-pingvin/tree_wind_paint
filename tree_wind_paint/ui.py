@@ -55,8 +55,7 @@ def _foliage_only(me, roles, names, edit_mode):
         materials = np.fromiter((f.material_index for f in bm.faces), dtype=np.int32)
         resolved = analysis.resolve_face_slots(materials, roles, names, lambda: _edit_face_sizes(bm))
     else:
-        materials = np.empty(len(me.polygons), np.int32)
-        me.polygons.foreach_get("material_index", materials)
+        materials = analysis.mesh_array(me.polygons, "material_index", np.int32)
         resolved = analysis.resolve_face_slots(materials, roles, names,
                                                lambda: analysis.MeshData(me).face_island_sizes())
     used = {resolved[i] for i in np.unique(np.clip(materials, 0, len(resolved) - 1))}
@@ -159,12 +158,23 @@ def channel_toggles(layout, s, names, chans="RGB"):
         grid.prop(s, name, toggle=True, icon=ICON[ch], text="")
 
 
-def brush_values(layout, s):
-    """The two brush values with the swap button between them."""
+def brush_controls(layout, s):
+    """Shared values, blend and shortcuts for 3D and UV painting."""
     row = layout.row(align=True)
     row.prop(s, "brush_value", text="")
     row.operator("tree_wind.swap_values", text="", icon='ARROW_LEFTRIGHT')
     row.prop(s, "brush_value_2", text="")
+    layout.row().prop(s, "gradient_blend", expand=True)
+    hint = layout.row()
+    hint.active = False
+    hint.label(text="X: swap · Ctrl+X: fill")
+
+
+def uv_copy_controls(layout, settings, iso):
+    sub = layout.column()
+    sub.enabled = iso is None
+    channel_toggles(sub, settings, ("uv_r", "uv_g", "uv_b", "uv_a"), "RGBA")
+    layout.operator("tree_wind.uv_copy", icon='UV_SYNC_SELECT')
 
 
 def channel_prop(layout, s, name, ch, *, slider=False):
@@ -336,38 +346,47 @@ class TREEWIND_PT_wind_preview(bpy.types.Panel):
         layout = self.layout
         ob = _mesh(context)
         mod = wind_preview.modifier(ob)
-        playing = context.screen is not None and context.screen.is_animation_playing
+        tree = wind_preview.tree_mode(ob, mod)
+        layout.operator_menu_enum("tree_wind.wind_model", "model",
+                                  text=wind_preview.NEW_MODEL if tree else wind_preview.OLD_MODEL,
+                                  translate=False)
+        playing = (context.screen is not None and context.screen.is_animation_playing
+                   and mod is not None and mod.show_viewport)
         row = layout.row(align=True)
         row.scale_y = 1.3
         row.operator("tree_wind.wind_preview", text="Stop" if playing else "Play Wind",
-                     icon='PAUSE' if playing else 'PLAY', depress=playing and mod is not None)
-        if mod is not None:
-            row.operator("tree_wind.wind_preview_remove", text="", icon='X')
+                     icon='PAUSE' if playing else 'PLAY', depress=playing)
+        pinned = wind_preview.pinned(ob, mod)
+        row.operator("tree_wind.wind_pin", text="", icon='PINNED' if pinned else 'UNPINNED',
+                     depress=pinned)
         if not wind_preview.usable(mod):
             hint = layout.column(align=True)
             hint.active = False
-            hint.label(text="UNIGINE mesh_base formula")
             hint.label(text="The tree moves only while playing")
             layout.operator("tree_wind.reset_wind_preview", icon='LOOP_BACK')
             return
-        # an operator, not the modifier's own switch: it puts the tree at rest at once
-        row = layout.row()
-        row.alignment = 'LEFT'
-        row.operator("tree_wind.wind_toggle", text="Wind on this tree", emboss=False,
-                     icon='CHECKBOX_HLT' if mod.show_render else 'CHECKBOX_DEHLT')
         col = layout.column(align=True)
         col.use_property_split = True
         col.use_property_decorate = False
-        col.active = mod.show_render
-        # named as in the UNIGINE material editor (English there), so values carry over
-        groups = (("Stem Offset", "Stem Radius", "Stem Speed", "Stem Noise"),
-                  ("Branch Offset", "Branch Speed"),
-                  ("Leaves Offset", "Leaves Speed", "Leaves Noise"))
-        for group in groups:
-            for name in group:
+        if tree:
+            for name, *_ in wind_preview.tree_animation.PARAMS:
+                if name in {"Branches Speed", "Leaves Tiling", "Wind X"}:
+                    col.separator()
+                field = col.row(align=True) if name == "Object Height" else col
+                wind_preview.draw_input(field, mod, "Tree " + name, text=name, translate=False)
+                if name == "Object Height":
+                    field.operator("tree_wind.auto_height", text="Auto")
+        else:
+            wind_preview.draw_input(col, mod, wind_preview.ADAPT_HEIGHT, text=iface_(wind_preview.ADAPT_HEIGHT))
+            if wind_preview.get_input(mod, wind_preview.ADAPT_HEIGHT):
+                wind_preview.draw_input(col, mod, wind_preview.REF_HEIGHT, text=iface_(wind_preview.REF_HEIGHT))
+            col.separator()
+            for name, *_ in wind_preview.PARAMS:
+                if name in {"Branch Offset", "Leaves Offset"}:
+                    col.separator()
                 wind_preview.draw_input(col, mod, name, text=name, translate=False)
             col.separator()
-        wind_preview.draw_input(col, mod, "Wind", text="Wind")
+            wind_preview.draw_input(col, mod, "Wind", text="Wind")
         layout.operator("tree_wind.reset_wind_preview", icon='LOOP_BACK')
         seconds = wind_preview.loop_seconds(mod)
         box = layout.box()
@@ -380,7 +399,7 @@ class TREEWIND_PT_wind_preview(bpy.types.Panel):
             box.operator("tree_wind.wind_loop_range", icon='PREVIEW_RANGE')
         note = layout.row()
         note.active = False
-        note.label(text="At rest when stopped: safe to export", icon='EXPORT')
+        note.label(text="Pinned for rendering" if pinned else "Stop before static export", icon='EXPORT')
 
 
 class TREEWIND_PT_channels(bpy.types.Panel):
@@ -400,11 +419,7 @@ class TREEWIND_PT_channels(bpy.types.Panel):
             layout.label(text=iface_("Painting {:s} of {:s}").format(channel, src),
                          icon=ICON.get(channel, 'BRUSH_DATA'), translate=False)
             s = context.scene.tree_wind
-            brush_values(layout, s)
-            layout.row().prop(s, "gradient_blend", expand=True)
-            hint = layout.row()
-            hint.active = False
-            hint.label(text="X: swap · Ctrl+X: fill")
+            brush_controls(layout, s)
             box = layout.box()
             row = box.row(align=True)
             running = ops_gradient.RUNNING["mode"]
@@ -440,13 +455,7 @@ class TREEWIND_PT_uv(bpy.types.Panel):
     poll = classmethod(_mesh_poll)
 
     def draw(self, context):
-        layout = self.layout
-        s = context.scene.tree_wind
-        me = context.active_object.data
-        sub = layout.column()
-        sub.enabled = isolated(me) is None
-        channel_toggles(sub, s, ("uv_r", "uv_g", "uv_b", "uv_a"), "RGBA")
-        layout.operator("tree_wind.uv_copy", icon='UV_SYNC_SELECT')
+        uv_copy_controls(self.layout, context.scene.tree_wind, isolated(context.active_object.data))
 
 
 # short lines: the sidebar is narrow and labels do not wrap
@@ -463,11 +472,9 @@ UV_HELP = (
 )
 
 
-class TREEWIND_PT_uv_help(bpy.types.Panel):
-    bl_space_type = 'VIEW_3D'
+class _UVHelp:
     bl_region_type = 'UI'
     bl_category = "Tree Wind"
-    bl_parent_id = "TREEWIND_PT_uv"
     bl_label = "How to Use"
     bl_options = {'DEFAULT_CLOSED'}
 
@@ -479,8 +486,14 @@ class TREEWIND_PT_uv_help(bpy.types.Panel):
     def draw(self, context):
         col = self.layout.column(align=True)
         col.active = False
-        for line in UV_HELP:
+        for line in self.lines:
             col.label(text=line)
+
+
+class TREEWIND_PT_uv_help(_UVHelp, bpy.types.Panel):
+    bl_space_type = 'VIEW_3D'
+    bl_parent_id = "TREEWIND_PT_uv"
+    lines = UV_HELP
 
 
 class TREEWIND_PT_uv_editor(bpy.types.Panel):
@@ -489,9 +502,7 @@ class TREEWIND_PT_uv_editor(bpy.types.Panel):
     bl_category = "Tree Wind"
     bl_label = "Tree Wind"
 
-    @classmethod
-    def poll(cls, context):
-        return _mesh(context) is not None
+    poll = classmethod(_mesh_poll)
 
     def draw_header(self, context):
         self.layout.label(text="", icon='OUTLINER_OB_FORCE_FIELD')
@@ -509,11 +520,7 @@ class TREEWIND_PT_uv_editor(bpy.types.Panel):
         grid.enabled = iso is None
         for ch in ('R', 'G', 'B', 'A'):
             grid.prop_enum(s, "gradient_channel", ch, text="", icon=ICON[ch])
-        brush_values(layout, s)
-        layout.row().prop(s, "gradient_blend", expand=True)
-        hint = layout.row()
-        hint.active = False
-        hint.label(text="X: swap · Ctrl+X: fill")
+        brush_controls(layout, s)
         running = ops_uv.UV_RUNNING["mode"]
         row = layout.row(align=True)
         row.scale_y = 1.3
@@ -536,11 +543,7 @@ class TREEWIND_PT_uv_editor(bpy.types.Panel):
         sub.active = s.uv_preview
         sub.prop(s, "uv_preview_opacity", text="", slider=True)
         layout.separator()
-        sub = layout.column()
-        sub.enabled = iso is None
-        channel_toggles(sub, s, ("uv_r", "uv_g", "uv_b", "uv_a"), "RGBA")
-        layout.operator("tree_wind.uv_copy", icon='UV_SYNC_SELECT')
-
+        uv_copy_controls(layout, s, iso)
 
 
 UV_EDITOR_HELP = (
@@ -557,24 +560,10 @@ UV_EDITOR_HELP = (
 )
 
 
-class TREEWIND_PT_uv_editor_help(bpy.types.Panel):
+class TREEWIND_PT_uv_editor_help(_UVHelp, bpy.types.Panel):
     bl_space_type = 'IMAGE_EDITOR'
-    bl_region_type = 'UI'
-    bl_category = "Tree Wind"
     bl_parent_id = "TREEWIND_PT_uv_editor"
-    bl_label = "How to Use"
-    bl_options = {'DEFAULT_CLOSED'}
-
-    poll = classmethod(_mesh_poll)
-
-    def draw_header(self, context):
-        self.layout.label(text="", icon='QUESTION')
-
-    def draw(self, context):
-        col = self.layout.column(align=True)
-        col.active = False
-        for line in UV_EDITOR_HELP:
-            col.label(text=line)
+    lines = UV_EDITOR_HELP
 
 
 def set_category(name):

@@ -6,10 +6,13 @@ Values are read and written through ``color_srgb``: for a byte colour
 attribute that is exactly the stored bytes / 255, i.e. what the engine gets.
 """
 
+from contextlib import contextmanager
+
 import bpy
 import numpy as np
 
-CHANNELS = ('R', 'G', 'B')
+from .analysis import mesh_array
+
 CHANNEL_INDEX = {'R': 0, 'G': 1, 'B': 2, 'A': 3}
 
 
@@ -46,12 +49,11 @@ def isolated(me):
     return None
 
 
-def _set_active(me, name):
+def set_active(me, name):
     attrs = me.color_attributes
-    for i, a in enumerate(attrs):
-        if a.name == name:
-            attrs.active_color_index = i
-            return
+    attr = attrs.get(name)
+    if attr is not None:
+        attrs.active_color = attr
 
 
 def wind_attribute(me, create=False):
@@ -83,7 +85,7 @@ def wind_attribute(me, create=False):
         buf = np.zeros((len(found.data), 4), np.float32)
         buf[:, 3] = 1.0
         found.data.foreach_set("color_srgb", buf.ravel())
-        _set_active(me, found.name)
+        attrs.active_color = found
         attrs.render_color_index = attrs.active_color_index
     if me.get(WIND_ATTR_KEY) != found.name:
         me[WIND_ATTR_KEY] = found.name
@@ -95,19 +97,15 @@ def remember_wind_attribute(me):
     found = wind_attribute(me)
     if found is not None and me.get(WIND_ATTR_KEY) != found.name:
         me[WIND_ATTR_KEY] = found.name
+    return found
 
 
 def loop_verts(me):
-    lv = np.empty(len(me.loops), np.int32)
-    me.loops.foreach_get("vertex_index", lv)
-    return lv
+    return mesh_array(me.loops, "vertex_index", np.int32)
 
 
 def read_elements(attr, field="color_srgb"):
-    n = len(attr.data)
-    buf = np.empty(n * 4, np.float32)
-    attr.data.foreach_get(field, buf)
-    return buf.reshape(n, 4)
+    return mesh_array(attr.data, field, np.float32, 4)
 
 
 def srgb_to_linear(values):
@@ -120,11 +118,18 @@ def srgb_to_linear(values):
 
 
 def read_corners(me, attr, field="color_srgb"):
-    """RGBA per corner (sRGB by default) whatever the attribute's domain."""
+    """A writable copy of RGBA per corner (sRGB by default) in either domain."""
     buf = read_elements(attr, field)
     if attr.domain == 'POINT':
         return buf[loop_verts(me)]
     return buf
+
+
+def whole_vertices(lv, mask, count):
+    """Only paint a vertex when every incident corner is allowed."""
+    total = np.bincount(lv, minlength=count)
+    inside = np.bincount(lv[mask], minlength=count)
+    return (total > 0) & (inside == total), total
 
 
 def write_corners(me, attr, rgba, mask=None):
@@ -139,12 +144,10 @@ def write_corners(me, attr, rgba, mask=None):
         mask = np.ones(len(rgba), bool)
     n = len(attr.data)
     original = read_elements(attr)
-    cur = original.copy()
+    cur = original.copy() if attr.data_type == 'FLOAT_COLOR' else original
     if attr.domain == 'POINT':
         lv = loop_verts(me)
-        total = np.bincount(lv, minlength=n)
-        inside = np.bincount(lv[mask], minlength=n)
-        whole = (total > 0) & (inside == total)
+        whole, total = whole_vertices(lv, mask, n)
         sums = np.stack([np.bincount(lv, weights=rgba[:, k], minlength=n) for k in range(4)], 1)
         cur[whole] = sums[whole] / total[whole, None]
     else:
@@ -164,25 +167,18 @@ def write_corners(me, attr, rgba, mask=None):
     me.update()
 
 
-def paint_mask(me, nl):
+def paint_mask(me):
     """Corners a Vertex Paint tool may change: never hidden ones, and only the
     selection with selection masking on."""
     lv = loop_verts(me)
-    total = np.empty(len(me.polygons), np.int32)
-    me.polygons.foreach_get("loop_total", total)
-    fhide = np.zeros(len(me.polygons), bool)
-    me.polygons.foreach_get("hide", fhide)
-    vhide = np.zeros(len(me.vertices), bool)
-    me.vertices.foreach_get("hide", vhide)
+    total = mesh_array(me.polygons, "loop_total", np.int32)
+    fhide = mesh_array(me.polygons, "hide", bool)
+    vhide = mesh_array(me.vertices, "hide", bool)
     mask = ~np.repeat(fhide, total) & ~vhide[lv]
     if me.use_paint_mask_vertex:
-        vsel = np.zeros(len(me.vertices), bool)
-        me.vertices.foreach_get("select", vsel)
-        mask &= vsel[lv]
+        mask &= mesh_array(me.vertices, "select", bool)[lv]
     if me.use_paint_mask:
-        fsel = np.zeros(len(me.polygons), bool)
-        me.polygons.foreach_get("select", fsel)
-        mask &= np.repeat(fsel, total)
+        mask &= np.repeat(mesh_array(me.polygons, "select", bool), total)
     return lv, mask
 
 
@@ -195,9 +191,18 @@ def blend_values(old, new, blend):
     return new
 
 
+def paint_grey(me, values, blend, mask):
+    """Blend into the isolated channel's grey working copy."""
+    attr = me.color_attributes[TEMP_ATTR]
+    rgba = read_corners(me, attr)
+    grey = blend_values(rgba[:, :3].mean(axis=1), values, blend)
+    rgba[mask, :3] = np.clip(grey[mask], 0.0, 1.0)[:, None]
+    write_corners(me, attr, rgba, mask)
+
+
 def write_channels(me, attr, values, channels, mask=None):
     """values: per corner (nl, 3) or (nl,) for a single channel."""
-    rgba = read_corners(me, attr).copy()
+    rgba = read_corners(me, attr)
     values = np.asarray(values, np.float32)
     for ch in channels:
         k = CHANNEL_INDEX[ch]
@@ -205,26 +210,22 @@ def write_channels(me, attr, values, channels, mask=None):
     write_corners(me, attr, rgba, mask)
 
 
-class ObjectMode:
+@contextmanager
+def object_mode(ob):
     """Run a block in object mode and return to the previous mode after it.
 
     Mesh arrays are only current outside edit mode, and attribute layers
     should not be added or removed under a paint mode.
     """
 
-    def __init__(self, ob):
-        self.ob = ob
-        self.mode = ob.mode
-
-    def __enter__(self):
-        if self.mode != 'OBJECT':
-            bpy.ops.object.mode_set(mode='OBJECT')
-        return self
-
-    def __exit__(self, *exc):
-        if self.mode != 'OBJECT' and self.ob.mode != self.mode:
-            bpy.ops.object.mode_set(mode=self.mode)
-        return False
+    mode = ob.mode
+    if mode != 'OBJECT':
+        bpy.ops.object.mode_set(mode='OBJECT')
+    try:
+        yield
+    finally:
+        if mode != 'OBJECT' and ob.mode != mode:
+            bpy.ops.object.mode_set(mode=mode)
 
 
 def show_colors(context):
@@ -239,24 +240,10 @@ def show_colors(context):
                     space.shading.color_type = 'VERTEX'
 
 
-def set_active(me, name):
-    _set_active(me, name)
-
-
 def drop_helper(me, name):
     attr = me.color_attributes.get(name)
     if attr is not None:
         me.color_attributes.remove(attr)
-
-
-def viewed_channels(settings):
-    """Channels the viewport shows, from the panel's channel toggles."""
-    picked = [c for c, on in (('R', settings.paint_r), ('G', settings.paint_g),
-                              ('B', settings.paint_b), ('A', settings.paint_a)) if on]
-    rgb = [c for c in picked if c != 'A']
-    if rgb:
-        return rgb
-    return ['A'] if 'A' in picked else []
 
 
 def preview(context):
@@ -274,14 +261,12 @@ def preview(context):
     me = ob.data
     if isolated(me):
         return
-    attr = wind_attribute(me)
+    attr = remember_wind_attribute(me)
     if attr is None:
         return
-    # the helper is about to be active: remember which layer the wind colours are in
     name = attr.name
-    if me.get(WIND_ATTR_KEY) != name:
-        me[WIND_ATTR_KEY] = name
-    view = viewed_channels(context.scene.tree_wind)
+    settings = context.scene.tree_wind
+    view = settings.channels() or (['A'] if settings.paint_a else [])
     if not view or set(view) == {'R', 'G', 'B'}:
         drop_helper(me, PREVIEW_ATTR)
         set_active(me, name)

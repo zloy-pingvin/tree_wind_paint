@@ -23,11 +23,9 @@ import bpy
 import numpy as np
 
 from . import analysis, uv_preview
-from .colors import (CHANNEL_INDEX, TEMP_ATTR, blend_values, isolated, preview, read_elements,
-                     srgb_to_linear, wind_attribute)
-from .ops_gradient import (PRESSES, _circle, add_handler, draw_guides, over_window,
-                           remove_handler, toggle_off, window_region)
-from .ops_uv import UV_RUNNING, mesh_arrays, scope_corners
+from .colors import blend_values, preview, read_elements, srgb_to_linear, whole_vertices
+from .ops_gradient import PRESSES, _circle, draw_guides, over_window
+from .ops_uv import UV_RUNNING, UVTool, mesh_arrays, scope_corners, uv_target
 from .props import brush_grey
 from .translations import iface_
 
@@ -51,36 +49,27 @@ class _Stroke:
         self.ob = ob
         self.edit = ob.mode == 'EDIT'
         s = context.scene.tree_wind
-        if isolated(me):
-            attr = me.color_attributes[TEMP_ATTR]
-            self.grey = True
-            self.channel = 0
-        else:
-            attr = wind_attribute(me)
-            self.grey = False
-            self.channel = CHANNEL_INDEX[s.gradient_channel]
+        attr, self.grey, self.channel = uv_target(me, s)
         # what is needed of the attribute, now: mesh_arrays rewrites the mesh's
         # layers in Edit Mode and the reference then points elsewhere
-        name = None if attr is None else attr.name
-        if name is not None:
-            self.point_domain = attr.domain == 'POINT'
-            self.float_data = attr.data_type == 'FLOAT_COLOR'
+        self.name = attr.name if attr is not None else None
         # the arrays as they are now, earlier strokes included
         with mesh_arrays(ob) as src:
             md = analysis.MeshData(src)
             uv = analysis.read_uv(src)
             if uv is None or len(uv) != md.nl:
                 raise ValueError("The mesh has no UV map")
-            mask = scope_corners(context, ob, me, md, uv, scope, point)
+            mask = scope_corners(context, ob, src, md, uv, scope, point)
             if mask is None:
                 raise ValueError("No faces in the UV editor: select leaves in Edit Mode")
-            data = None if name is None else src.color_attributes.get(name)
+            data = src.color_attributes.get(self.name) if self.name is not None else None
             if data is None:
                 raise ValueError("No wind colours yet: run Auto Paint")
+            self.point_domain = data.domain == 'POINT'
+            self.float_data = data.data_type == 'FLOAT_COLOR'
             count = len(data.data)
-            srgb = read_elements(data).astype(np.float64)
-            self.rgba = read_elements(data, "color") if self.float_data else srgb.astype(np.float32)
-        self.name = name
+            srgb = read_elements(data)
+            self.rgba = read_elements(data, "color") if self.float_data else srgb
         if self.edit:
             # the mesh's colour data cannot be written in Edit Mode: the edit mesh takes it
             self.bm = bmesh.from_edit_mesh(me)
@@ -95,18 +84,14 @@ class _Stroke:
             self.layer = group.get(self.name)
             if self.layer is None or len(self.elems) != count:
                 raise ValueError("The edit mesh does not match the mesh: leave Edit Mode and back")
-        n = count
-        self.orig = (srgb[:, :3].mean(axis=1) if self.grey else srgb[:, self.channel]).copy()
+        self.orig = (srgb[:, :3].mean(axis=1, dtype=np.float64) if self.grey
+                     else srgb[:, self.channel].astype(np.float64))
         self.lv = md.loop_vert
         if self.point_domain:
-            # a vertex is shared by every face around it: paint it only when
-            # all of its corners are allowed
-            total = np.bincount(md.loop_vert, minlength=n)
-            allowed = np.bincount(md.loop_vert[mask], minlength=n)
-            self.vert_ok = (total > 0) & (allowed == total)
-        self.corners = np.where(mask)[0]
+            self.vert_ok, _ = whole_vertices(md.loop_vert, mask, count)
+        self.corners = np.flatnonzero(mask)
         self.uv = uv[self.corners]
-        self.weight = np.zeros(n)
+        self.weight = np.zeros(count)
         self.value = brush_grey("color")
         self.blend = s.gradient_blend
         self.hardness = s.uv_brush_hardness
@@ -118,7 +103,7 @@ class _Stroke:
     def dab(self, centre, radius_uv):
         """Weights of one brush dab at centre (UV); radius_uv per axis."""
         d = (self.uv - np.asarray(centre)) / np.asarray(radius_uv)
-        t = np.sqrt((d * d).sum(1))
+        t = np.linalg.norm(d, axis=1)
         inside = t < 1.0
         if not inside.any():
             return
@@ -129,16 +114,17 @@ class _Stroke:
         if self.point_domain:
             elems = self.lv[corners]
             keep = self.vert_ok[elems]
-            elems, w = elems[keep], w[keep]
+            # Several corners may hit one vertex. Combine just these hits.
+            elems, inverse = np.unique(elems[keep], return_inverse=True)
+            strongest = np.zeros(len(elems))
+            np.maximum.at(strongest, inverse.ravel(), w[keep])
+            w = strongest
         else:
             elems = corners
-        if not len(elems):
-            return
-        cur = np.zeros(len(self.weight))
-        np.maximum.at(cur, elems, w)
-        grew = np.where(cur > self.weight + 1e-4)[0]
-        self.weight[grew] = cur[grew]
-        self._write(grew)
+        grew = w > self.weight[elems] + 1e-4
+        idx = elems[grew]
+        self.weight[idx] = w[grew]
+        self._write(idx)
 
     def _write(self, idx):
         if not len(idx):
@@ -148,21 +134,20 @@ class _Stroke:
         # Keep other components in their native storage; converting the
         # complete FLOAT_COLOR buffer through sRGB would also edit them.
         stored = srgb_to_linear(val) if self.float_data and (self.grey or self.channel < 3) else val
-        rgba = self.rgba[idx].copy()
+        rgba = self.rgba[idx]
         if self.grey:
             rgba[:, :3] = stored[:, None]
         else:
             rgba[:, self.channel] = stored
+        indices = idx.tolist()
         if self.edit:
-            layer, elems = self.layer, self.elems
-            for i, c in zip(idx.tolist(), rgba.tolist()):
-                elems[i][layer] = c
-            self.changed.update(idx.tolist())
+            for i, c in zip(indices, rgba.tolist()):
+                self.elems[i][self.layer] = c
         else:
             self.rgba[idx] = rgba
             attr = self.ob.data.color_attributes[self.name]
             attr.data.foreach_set("color" if self.float_data else "color_srgb", self.rgba.ravel())
-            self.changed.update(idx.tolist())
+        self.changed.update(indices)
 
     def flush(self):
         if self.edit:
@@ -171,53 +156,23 @@ class _Stroke:
             self.ob.data.update()
 
 
-class TREEWIND_OT_uv_brush(bpy.types.Operator):
+class TREEWIND_OT_uv_brush(UVTool, bpy.types.Operator):
     bl_idname = "tree_wind.uv_brush"
     bl_label = "UV Brush"
     bl_description = ("Paint the channel with the mouse in the UV editor: every copy of the card "
                       "under the brush is painted too. [ ] resize, Esc or right click: done")
     bl_options = set()   # one undo step per stroke, pushed by the tool
 
-    @classmethod
-    def poll(cls, context):
-        ob = context.active_object
-        return ob is not None and ob.type == 'MESH'
+    mode = 'BRUSH'
 
-    def invoke(self, context, event):
-        if toggle_off(UV_RUNNING, bpy.types.SpaceImageEditor, 'BRUSH'):   # pressed again: off
-            for a in context.screen.areas:
-                a.tag_redraw()
-            context.workspace.status_text_set(None)
-            return {'CANCELLED'}
-        area = context.area
-        region = window_region(area) if area and area.type == 'IMAGE_EDITOR' else None
-        if region is None:
-            self.report({'ERROR'}, iface_("Run it from the UV editor"))
-            return {'CANCELLED'}
-        self._area = area
-        self._region = region
+    def _start(self, context):
         self._stroke = None
         self._cursor = None
         self._last = None
-        UV_RUNNING["token"] += 1
-        UV_RUNNING["mode"] = 'BRUSH'
-        self._token = UV_RUNNING["token"]
-        add_handler(bpy.types.SpaceImageEditor, self._token, self._draw)
-        context.window_manager.modal_handler_add(self)
-        self._status(context)
-        area.tag_redraw()
-        return {'RUNNING_MODAL'}
 
     def _status(self, context):
         context.workspace.status_text_set(iface_(
             "UV Brush: drag to paint · [ ] size · Esc / right click: done"))
-
-    def _cleanup(self, context):
-        remove_handler(bpy.types.SpaceImageEditor, self._token)
-        if UV_RUNNING["token"] == self._token:
-            UV_RUNNING["mode"] = None
-            context.workspace.status_text_set(None)
-        self._area.tag_redraw()
 
     def _draw(self):
         if self._cursor is None or bpy.context.area != self._area:
@@ -229,19 +184,15 @@ class TREEWIND_OT_uv_brush(bpy.types.Operator):
                          (_circle(self._cursor, r * bpy.context.scene.tree_wind.uv_brush_hardness),
                           (v, v, v, 0.5))])
 
-    def _radius_uv(self, radius_px):
-        v2d = self._region.view2d
-        x0, y0 = v2d.region_to_view(0.0, 0.0)
-        x1, y1 = v2d.region_to_view(radius_px, radius_px)
-        return (max(abs(x1 - x0), 1e-9), max(abs(y1 - y0), 1e-9))
-
     def _paint_to(self, context, px):
         """Dabs from the last point to px, a quarter radius apart."""
         r = context.scene.tree_wind.uv_brush_radius
-        radius_uv = self._radius_uv(r)
-        start = self._last or px
-        steps = max(1, int(math.hypot(px[0] - start[0], px[1] - start[1]) / max(r * 0.25, 1.0)))
         v2d = self._region.view2d
+        x0, y0 = v2d.region_to_view(0.0, 0.0)
+        x1, y1 = v2d.region_to_view(r, r)
+        radius_uv = (max(abs(x1 - x0), 1e-9), max(abs(y1 - y0), 1e-9))
+        start = self._last or px
+        steps = max(1, int(math.dist(px, start) / max(r * 0.25, 1.0)))
         for i in range(1, steps + 1):
             f = i / steps
             p = (start[0] + (px[0] - start[0]) * f, start[1] + (px[1] - start[1]) * f)

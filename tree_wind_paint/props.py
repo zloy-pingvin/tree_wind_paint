@@ -23,8 +23,7 @@ def _show_picked(_self, context):
 
 def _uv_preview_changed(_self, context):
     from . import uv_preview   # it imports this module
-    uv_preview.mark_dirty()
-    uv_preview.redraw(context)
+    uv_preview.redraw(context, rebuild=True)
 
 
 def _uv_preview_redraw(_self, context):
@@ -163,6 +162,19 @@ def _sync_brush(scene, _depsgraph):
         _set_blend(settings, settings["pending_blend"])
 
 
+GRADIENT_CHANNEL_ITEMS = (
+    ('R', "R", "Leaf flutter", ICON['R'], 0),
+    ('G', "G", "Time offset", ICON['G'], 1),
+    ('B', "B", "Branch bend", ICON['B'], 2),
+    ('A', "A", "Ambient occlusion: every copy of a card gets the same value", ICON['A'], 3),
+)
+
+GRADIENT_BLEND_ITEMS = (
+    ('REPLACE', "Replace", "The new value replaces the old one", 0),
+    ('ADD', "Add", "The new value is added to the old one", 1),
+    ('MULTIPLY', "Multiply", "The old value is multiplied by the new one", 2),
+)
+
 GRADIENT_SCOPE_ITEMS = (
     ('CARD', "Card Under Cursor", "Only the UV island the drag starts on, on every leaf that "
                                   "shares its UVs", 0),
@@ -256,13 +268,7 @@ class TreeWindSettings(bpy.types.PropertyGroup):
     uv_b: BoolProperty(name="B", default=False, description="Copy the blue channel")
     uv_a: BoolProperty(name="A", default=False, description="Copy the alpha channel")
 
-    gradient_channel: EnumProperty(
-        name="Channel", default='R',
-        items=(('R', "R", "Leaf flutter", ICON['R'], 0),
-               ('G', "G", "Time offset", ICON['G'], 1),
-               ('B', "B", "Branch bend", ICON['B'], 2),
-               ('A', "A", "Ambient occlusion: every copy of a card gets the same value",
-                ICON['A'], 3)))
+    gradient_channel: EnumProperty(name="Channel", default='R', items=GRADIENT_CHANNEL_ITEMS)
     gradient_power: FloatProperty(
         name="Curve", default=1.0, min=0.2, max=16.0,
         description="1 is linear, higher keeps the gradient low until near its end")
@@ -274,10 +280,8 @@ class TreeWindSettings(bpy.types.PropertyGroup):
     # values just like the gradients do.
     gradient_blend: EnumProperty(
         name="Blend",
-        items=(('REPLACE', "Replace", "The new value replaces the old one", 0),
-               ('ADD', "Add", "The new value is added to the old one", 1),
-               ('MULTIPLY', "Multiply", "The old value is multiplied by the new one", 2)),
-        get=lambda self: _get_blend(self), set=lambda self, value: _set_blend(self, value),
+        items=GRADIENT_BLEND_ITEMS,
+        get=_get_blend, set=_set_blend,
         description="How the brush and the gradients combine with the channel "
                     "(the same as the brush blend in the header)")
     radial_shape: EnumProperty(

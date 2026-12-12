@@ -13,7 +13,7 @@ import numpy as np
 from bpy.props import BoolProperty, EnumProperty, FloatProperty, IntProperty
 
 from .colors import (BRANCHES_ATTR, CHANNEL_INDEX, ISO_CH_KEY, ISO_SRC_KEY, PREVIEW_ATTR, TEMP_ATTR,
-                     ObjectMode, blend_values, drop_helper, isolated, paint_mask, preview,
+                     object_mode, drop_helper, isolated, paint_grey, paint_mask, preview,
                      read_corners, set_active, show_colors, srgb_to_linear, wind_attribute, write_channels,
                      write_corners)
 from . import wind_preview
@@ -34,13 +34,11 @@ def _mesh_poll(context):
 
 def _drop_temp(me):
     src = me.get(ISO_SRC_KEY)
-    tmp = me.color_attributes.get(TEMP_ATTR)
-    if tmp is not None:
-        me.color_attributes.remove(tmp)
+    drop_helper(me, TEMP_ATTR)
     for key in (ISO_SRC_KEY, ISO_CH_KEY):
         if key in me:
             del me[key]
-    if src and src in me.color_attributes:
+    if src:
         set_active(me, src)
 
 
@@ -73,7 +71,7 @@ class TREEWIND_OT_channel_edit(bpy.types.Operator):
             self.report({'ERROR'}, iface_("Apply or cancel the channel being painted first"))
             return {'CANCELLED'}
         wind_preview.rest(ob)   # paint the tree at rest, not as the wind moves it
-        with ObjectMode(ob):
+        with object_mode(ob):
             attr = wind_attribute(me, create=True)
             # by name: adding or removing a layer leaves old references pointing elsewhere
             src_name = attr.name
@@ -110,7 +108,7 @@ class TREEWIND_OT_channel_apply(bpy.types.Operator):
         ob = context.active_object
         me = ob.data
         src_name, channel = isolated(me)
-        with ObjectMode(ob):
+        with object_mode(ob):
             src = me.color_attributes.get(src_name)
             if src is None:
                 # keep the painting: the source may only have been renamed
@@ -128,7 +126,7 @@ class TREEWIND_OT_channel_apply(bpy.types.Operator):
                 original = _native_grey(me, src, channel)
                 changed = np.any(read_corners(me, tmp, "color")[:, :3] != original[:, None], axis=1)
                 if np.any(changed):
-                    rgba = read_corners(me, src).copy()
+                    rgba = read_corners(me, src)
                     rgba[changed, CHANNEL_INDEX[channel]] = grey[changed]
                     write_corners(me, src, rgba)
             else:
@@ -149,7 +147,7 @@ class TREEWIND_OT_channel_cancel(bpy.types.Operator):
 
     def execute(self, context):
         ob = context.active_object
-        with ObjectMode(ob):
+        with object_mode(ob):
             _drop_temp(ob.data)
         preview(context)
         return {'FINISHED'}
@@ -183,24 +181,15 @@ class TREEWIND_OT_randomize_parts(bpy.types.Operator):
         v1 = brush_grey("secondary_color")
         ob = context.active_object
         me = ob.data
-        with ObjectMode(ob):
-            nl = len(me.loops)
-            lv, mask = paint_mask(me, nl)
-            nxt = np.arange(nl) + 1
-            start = np.empty(len(me.polygons), np.int32)
-            total = np.empty(len(me.polygons), np.int32)
-            me.polygons.foreach_get("loop_start", start)
-            me.polygons.foreach_get("loop_total", total)
-            nxt[start + total - 1] = start
-            lab = analysis.components(len(me.vertices), lv.astype(np.int64), lv[nxt].astype(np.int64))
+        with object_mode(ob):
+            lv, mask = paint_mask(me)
+            start = analysis.mesh_array(me.polygons, "loop_start", np.int32)
+            nxt = analysis.next_corners(len(lv), start)
+            lab = analysis.components(len(me.vertices), lv, lv[nxt])
             parts, part = np.unique(lab, return_inverse=True)
             rng = np.random.default_rng(self.seed)
             value = (v0 + (v1 - v0) * rng.random(len(parts)))[part.ravel()]
-            tmp = me.color_attributes[TEMP_ATTR]
-            rgba = read_corners(me, tmp).copy()
-            new = np.clip(blend_values(rgba[:, :3].mean(axis=1), value[lv], settings.gradient_blend), 0.0, 1.0)
-            rgba[mask, :3] = new[mask, None]
-            write_corners(me, tmp, rgba, mask)
+            paint_grey(me, value[lv], settings.gradient_blend, mask)
             count = len(np.unique(part.ravel()[lv[mask]]))
         self.report({'INFO'}, iface_("Random values on {:d} parts").format(count))
         return {'FINISHED'}
@@ -254,10 +243,10 @@ class TREEWIND_OT_levels(bpy.types.Operator):
     def execute(self, context):
         ob = context.active_object
         me = ob.data
-        with ObjectMode(ob):
-            lv, mask = paint_mask(me, len(me.loops))
+        with object_mode(ob):
+            _, mask = paint_mask(me)
             tmp = me.color_attributes[TEMP_ATTR]
-            rgba = read_corners(me, tmp).copy()
+            rgba = read_corners(me, tmp)
             v = rgba[:, :3].mean(axis=1)
             t = np.clip((v - self.in_black) / max(self.in_white - self.in_black, 1e-6), 0.0, 1.0)
             t = t ** (1.0 / self.gamma)
@@ -317,9 +306,7 @@ class TREEWIND_OT_swap_values(bpy.types.Operator):
 
     def execute(self, context):
         s = context.scene.tree_wind
-        first = s.brush_value
-        s.brush_value = s.brush_value_2
-        s.brush_value_2 = first
+        s.brush_value, s.brush_value_2 = s.brush_value_2, s.brush_value
         return {'FINISHED'}
 
 
@@ -342,7 +329,7 @@ class TREEWIND_OT_show_wind(bpy.types.Operator):
             self.report({'WARNING'}, iface_("No wind colours yet: run Auto Paint"))
             return {'CANCELLED'}
         name = attr.name
-        with ObjectMode(ob):
+        with object_mode(ob):
             drop_helper(me, BRANCHES_ATTR)
             # all channels, whatever the toggles show: helpers must not reach an export
             drop_helper(me, PREVIEW_ATTR)

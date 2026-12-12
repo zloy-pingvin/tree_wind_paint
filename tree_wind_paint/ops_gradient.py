@@ -28,12 +28,14 @@ from gpu_extras.batch import batch_for_shader
 from mathutils import Vector, geometry
 from mathutils.bvhtree import BVHTree
 
-from .colors import (TEMP_ATTR, ObjectMode, blend_values, isolated, paint_mask, read_corners,
-                     write_corners)
+from .analysis import mesh_array
+from .colors import TEMP_ATTR, object_mode, isolated, loop_verts, paint_grey, paint_mask
 from .props import brush_grey
 from .translations import iface_
 
 CIRCLE_SEGMENTS = 48
+UNIT_CIRCLE = tuple((math.cos(math.tau * i / CIRCLE_SEGMENTS), math.sin(math.tau * i / CIRCLE_SEGMENTS))
+                    for i in range(CIRCLE_SEGMENTS + 1))
 WHEEL_STEP = 1.15
 
 # The gradient tool that is waiting for or doing a drag: the panel shows its
@@ -121,10 +123,7 @@ def stop_all():
 
 
 def window_region(area):
-    for region in area.regions:
-        if region.type == 'WINDOW':
-            return region
-    return None
+    return next((region for region in area.regions if region.type == 'WINDOW'), None)
 
 
 def over_window(area, region, event):
@@ -149,7 +148,7 @@ def over_window(area, region, event):
     return True
 
 
-def toggle_off(running, space, mode):
+def toggle_off(context, running, space, mode):
     """A tool's button pressed again while that tool runs: stop it.
     Returns True when it did."""
     if running["mode"] != mode:
@@ -157,6 +156,9 @@ def toggle_off(running, space, mode):
     remove_handler(space, running["token"])
     running["token"] += 1   # the running tool sees it at its next event and ends
     running["mode"] = None
+    for area in context.screen.areas:
+        area.tag_redraw()
+    context.workspace.status_text_set(None)
     return True
 
 
@@ -189,9 +191,7 @@ def draw_guides(segs, strips):
 
 def _circle(center, radius):
     cx, cy = center
-    return [(cx + radius * math.cos(2 * math.pi * i / CIRCLE_SEGMENTS),
-             cy + radius * math.sin(2 * math.pi * i / CIRCLE_SEGMENTS))
-            for i in range(CIRCLE_SEGMENTS + 1)]
+    return [(cx + radius * x, cy + radius * y) for x, y in UNIT_CIRCLE]
 
 
 class TREEWIND_OT_gradient(bpy.types.Operator):
@@ -215,10 +215,7 @@ class TREEWIND_OT_gradient(bpy.types.Operator):
     # --- setup ----------------------------------------------------------------
 
     def invoke(self, context, event):
-        if toggle_off(RUNNING, bpy.types.SpaceView3D, self.mode):
-            for area in context.screen.areas:
-                area.tag_redraw()
-            context.workspace.status_text_set(None)
+        if toggle_off(context, RUNNING, bpy.types.SpaceView3D, self.mode):
             return {'CANCELLED'}
         area = context.area
         region = window_region(area) if area and area.type == 'VIEW_3D' else None
@@ -235,7 +232,6 @@ class TREEWIND_OT_gradient(bpy.types.Operator):
         self._region = region
         self._rv3d = region.data
         self._a = self._b = None
-        self._a3 = self._b3 = None
         RUNNING["token"] += 1
         RUNNING["mode"] = self.mode
         self._token = RUNNING["token"]
@@ -250,27 +246,20 @@ class TREEWIND_OT_gradient(bpy.types.Operator):
         the object's transform changed since they were made (while the tool
         waits, Blender works as usual: the tree may be moved or edited)."""
         me = ob.data
-        nv = len(me.vertices)
-        local = np.empty(nv * 3, np.float32)
-        me.vertices.foreach_get("co", local)
+        local = mesh_array(me.vertices, "co", np.float32, 3)
         # the faces too: the same vertices can be joined differently
-        loops = np.empty(len(me.loops), np.int32)
-        me.loops.foreach_get("vertex_index", loops)
-        totals = np.empty(len(me.polygons), np.int32)
-        me.polygons.foreach_get("loop_total", totals)
+        loops = loop_verts(me)
+        totals = mesh_array(me.polygons, "loop_total", np.int32)
         topology = np.concatenate([loops, totals])
         mw = np.array(ob.matrix_world)
         if self._local is not None and np.array_equal(local, self._local) \
                 and np.array_equal(topology, self._topology) and np.array_equal(mw, self._matrix):
             return
         self._local, self._topology, self._matrix = local, topology, mw
-        co = local.reshape(nv, 3).astype(np.float64)
-        self._co = co @ mw[:3, :3].T + mw[:3, 3]
+        self._co = local @ mw[:3, :3].T + mw[:3, 3]
         me.calc_loop_triangles()
-        tris = np.empty(len(me.loop_triangles) * 3, np.int32)
-        me.loop_triangles.foreach_get("vertices", tris)
-        self._bvh = BVHTree.FromPolygons(self._co.tolist(), tris.reshape(-1, 3).tolist(),
-                                         all_triangles=True)
+        tris = mesh_array(me.loop_triangles, "vertices", np.int32, 3)
+        self._bvh = BVHTree.FromPolygons(self._co.tolist(), tris.tolist(), all_triangles=True)
         self._center = Vector(self._co.mean(axis=0))
 
     def _same_mesh(self, context):
@@ -301,23 +290,17 @@ class TREEWIND_OT_gradient(bpy.types.Operator):
 
     # --- 3D points under the cursor ---------------------------------------------
 
-    def _ray(self, px):
+    def _project(self, px, through, *, surface=True):
+        """Pick the surface or fall back to the view plane through a known point."""
         origin = view3d_utils.region_2d_to_origin_3d(self._region, self._rv3d, px)
         direction = view3d_utils.region_2d_to_vector_3d(self._region, self._rv3d, px)
-        return origin, direction
-
-    def _view_dir(self):
-        return self._rv3d.view_rotation @ Vector((0.0, 0.0, -1.0))
-
-    def _on_plane(self, px, through):
-        origin, direction = self._ray(px)
-        hit = geometry.intersect_line_plane(origin, origin + direction, through, self._view_dir())
+        if surface:
+            hit = self._bvh.ray_cast(origin, direction)[0]
+            if hit is not None:
+                return hit
+        normal = self._rv3d.view_rotation @ Vector((0.0, 0.0, -1.0))
+        hit = geometry.intersect_line_plane(origin, origin + direction, through, normal)
         return hit if hit is not None else through.copy()
-
-    def _surface_or_plane(self, px, through):
-        origin, direction = self._ray(px)
-        loc, _n, _i, _d = self._bvh.ray_cast(origin, direction)
-        return loc if loc is not None else self._on_plane(px, through)
 
     def _px_radius(self, at, radius):
         """Screen size in pixels of a world distance at a point."""
@@ -331,12 +314,8 @@ class TREEWIND_OT_gradient(bpy.types.Operator):
     def _ends(self):
         """World start and end points of the drag."""
         settings = bpy.context.scene.tree_wind
-        a3 = self._a3
-        if self.mode == 'RADIAL' and settings.radial_shape == 'SPHERE':
-            b3 = self._on_plane(self._b, a3)
-        else:
-            b3 = self._surface_or_plane(self._b, a3)
-        return a3, b3
+        sphere = self.mode == 'RADIAL' and settings.radial_shape == 'SPHERE'
+        return self._a3, self._project(self._b, self._a3, surface=not sphere)
 
     # --- drawing ----------------------------------------------------------------
 
@@ -395,9 +374,7 @@ class TREEWIND_OT_gradient(bpy.types.Operator):
             if event.type == 'LEFTMOUSE' and event.value in PRESSES and inside:
                 self._refresh(context.active_object)
                 self._a = self._b = (x, y)
-                origin, direction = self._ray(self._a)
-                loc, _n, _i, _d = self._bvh.ray_cast(origin, direction)
-                self._a3 = loc if loc is not None else self._on_plane(self._a, self._center)
+                self._a3 = self._project(self._a, self._center)
                 self._area.tag_redraw()
                 return {'RUNNING_MODAL'}
             return {'PASS_THROUGH'}
@@ -450,7 +427,7 @@ class TREEWIND_OT_gradient(bpy.types.Operator):
         front = w > 1e-9
         ndc = clip[:, :2] / np.where(front, w, 1.0)[:, None]
         px = (ndc * 0.5 + 0.5) * np.array([self._region.width, self._region.height])
-        radius = max(math.hypot(b[0] - a[0], b[1] - a[1]), 1e-9)
+        radius = max(math.dist(a, b), 1e-9)
         dist = np.linalg.norm(px - np.array(a, np.float64), axis=1)
         return front & (dist <= radius), np.clip(dist / radius, 0.0, 1.0)
 
@@ -462,14 +439,10 @@ class TREEWIND_OT_gradient(bpy.types.Operator):
         value = v_start + (v_end - v_start) * t
         ob = context.active_object
         me = ob.data
-        with ObjectMode(ob):
-            lv, mask = paint_mask(me, len(me.loops))
+        with object_mode(ob):
+            lv, mask = paint_mask(me)
             mask &= inside[lv]
-            tmp = me.color_attributes[TEMP_ATTR]
-            rgba = read_corners(me, tmp).copy()
-            new = blend_values(rgba[:, :3].mean(axis=1), value[lv], settings.gradient_blend)
-            rgba[mask, :3] = np.clip(new[mask], 0.0, 1.0)[:, None]
-            write_corners(me, tmp, rgba, mask)
+            paint_grey(me, value[lv], settings.gradient_blend, mask)
         return len(np.unique(lv[mask]))
 
 

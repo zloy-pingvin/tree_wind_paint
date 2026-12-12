@@ -21,6 +21,12 @@ def iface_(text):
 
 
 ru_RU = {
+    ("*", "Adapt to Height"): "Адаптировать к высоте",
+    ("*", "Reference Height"): "Эталонная высота",
+    ("*", "Reduce branch and leaf movement on shorter plants"):
+        "Уменьшать размах движения ветвей и листьев у невысоких растений",
+    ("*", "Trees at this height or taller use the full branch and leaf amplitudes"):
+        "При этой высоте и выше ветви и листья движутся с полной амплитудой",
     ("*", "Cycles cancelled the AO bake"): "Cycles отменил запекание AO",
     # --- panels -------------------------------------------------------------
     ("*", "Tree Wind"): "Ветер дерева",
@@ -176,25 +182,35 @@ ru_RU = {
     ("*", "Notes"): "Заметки",
     ("*", "The wind preview moves the tree only while the timeline plays"):
         "Предпросмотр ветра двигает дерево, только пока играет таймлайн",
-    ("*", "Alembic and USD export as rendered: turn off Wind on this tree for them"):
-        "Alembic и USD экспортируют как в рендере: для них выключи «Ветер на этом дереве»",
-    (_OP, "Wind on This Tree"): "Ветер на этом дереве",
-    (_OP, "Wind on this tree"): "Ветер на этом дереве",
-    ("*", "Whether this tree moves with the wind while the timeline plays, and in renders"):
-        "Двигается ли это дерево от ветра, пока играет таймлайн, и в рендере",
+    ("*", "Unpin and stop wind before exporting a static tree"):
+        "Перед экспортом дерева без анимации открепи модификатор и останови ветер",
+    (_OP, "Pin Wind Modifier"): "Закрепить модификатор ветра",
+    ("*", "Keep the Geometry Nodes modifier for keyframes and rendering. "
+          "Unpin to remove it on stop or immediately if paused. Slider values are kept"):
+        "Оставить модификатор Geometry Nodes для ключевых кадров и рендера. "
+        "Если открепить его, он удалится при остановке или сразу, если ветер уже остановлен. "
+        "Значения параметров сохранятся",
     ("*", "Wind Preview"): "Предпросмотр ветра",
     (_OP, "Wind Preview"): "Предпросмотр ветра",
     (_OP, "Reset Wind Parameters"): "Сбросить параметры ветра",
     ("*", "Restore the stem, branch, leaf and wind vector defaults for this tree"):
         "Вернуть параметры движения ствола, ветвей, листьев и вектор ветра "
         "по умолчанию для выбранного дерева",
-    ("*", "Play the tree's wind in the viewport as UNIGINE moves it, from its wind colours; "
-          "press again to stop. The tree moves only while the timeline plays, so exports "
-          "always get it at rest"):
-        "Проиграть ветер дерева во вьюпорте так, как его двигает UNIGINE, по цветам ветра; "
-        "повторное нажатие — стоп. Дерево движется только во время воспроизведения, поэтому "
-        "при экспорте оно всегда в покое",
-    ("*", "UNIGINE mesh_base formula"): "Формула UNIGINE mesh_base",
+    ("*", "Start or stop wind for the active tree. Other trees keep playing. "
+          "New UNIGINE Animation measures the height unless you set it manually"):
+        "Запустить или остановить ветер для активного дерева. Остальные деревья продолжат "
+        "двигаться. New UNIGINE Animation измеряет высоту, если она не задана вручную",
+    ("*", "Choose the wind formula for this object. Each model keeps its own settings"):
+        "Выбрать формулу ветра для этого объекта. У каждого режима свои настройки",
+    (_OP, "Wind Model"): "Модель ветра",
+    (_OP, "Auto"): "Авто",
+    (_OP, "Auto Height"): "Определить высоту дерева",
+    ("*", "Set Object Height once from the tree at rest along its local Z axis, "
+          "including object scale. Click again after resizing"):
+        "Измерить высоту дерева в покое по локальной оси Z с учётом масштаба. "
+        "После изменения размера нажми ещё раз",
+    ("*", "Tree height is outside the Object Height range"):
+        "Высота дерева выходит за пределы диапазона Object Height",
     ("*", "The tree moves only while playing"): "Дерево движется только при воспроизведении",
     (_OP, "Play Wind"): "Играть ветер",
     (_OP, "Stop"): "Стоп",
@@ -202,7 +218,6 @@ ru_RU = {
     (_OP, "Remove Wind Preview"): "Убрать предпросмотр ветра",
     ("*", "Take the wind preview modifier off this tree (its values are kept)"):
         "Снять модификатор предпросмотра ветра с дерева (значения сохраняются)",
-    ("*", "Wind on this tree"): "Ветер на этом дереве",
     ("*", "No short repeat at these speeds"): "При этих скоростях короткого повтора нет",
     ("*", "Repeats every {:.2f} s ({:d} frames)"): "Повтор каждые {:.2f} с ({:d} кадров)",
     (_OP, "Loop Frame Range"): "Диапазон кадров на повтор",
@@ -212,7 +227,8 @@ ru_RU = {
         "рендер зацикливались",
     ("*", "Frames {:d}-{:d}: the wind repeats every {:.2f} s"):
         "Кадры {:d}–{:d}: ветер повторяется каждые {:.2f} с",
-    ("*", "At rest when stopped: safe to export"): "В покое при остановке: можно экспортировать",
+    ("*", "Pinned for rendering"): "Закреплено для рендера",
+    ("*", "Stop before static export"): "Останови ветер перед экспортом",
     ("*", "Invert"): "Инвертировать",
     ("*", "Turn the result over: black becomes white (after the levels)"):
         "Перевернуть результат: чёрное станет белым (после уровней)",

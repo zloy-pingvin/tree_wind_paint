@@ -67,10 +67,21 @@ class TreeError(Exception):
     pass
 
 
-def _get(coll, attr, n, width, dtype):
-    buf = np.empty(n * width, dtype=dtype)
-    coll.foreach_get(attr, buf)
-    return buf.reshape(n, width) if width > 1 else buf
+def mesh_array(coll, attr, dtype, width=1):
+    """Bulk-read a scalar or vector property using Blender's native dtype."""
+    shape = len(coll) if width == 1 else (len(coll), width)
+    buf = np.empty(shape, dtype=dtype)
+    coll.foreach_get(attr, buf.ravel())
+    return buf
+
+
+def next_corners(count, starts):
+    """Successor of each loop, wrapping at the end of each polygon."""
+    nxt = np.arange(count) + 1
+    if len(starts):
+        ends = np.append(starts[1:], count) - 1
+        nxt[ends] = starts
+    return nxt
 
 
 class MeshData:
@@ -79,22 +90,19 @@ class MeshData:
     def __init__(self, me):
         nv, nl, npoly = len(me.vertices), len(me.loops), len(me.polygons)
         self.nv, self.nl, self.npoly = nv, nl, npoly
-        self.co = _get(me.vertices, "co", nv, 3, np.float32).astype(np.float64)
-        self.loop_vert = _get(me.loops, "vertex_index", nl, 1, np.int32).astype(np.int64)
-        self.poly_start = _get(me.polygons, "loop_start", npoly, 1, np.int32).astype(np.int64)
-        self.poly_total = _get(me.polygons, "loop_total", npoly, 1, np.int32).astype(np.int64)
-        self.poly_mat = _get(me.polygons, "material_index", npoly, 1, np.int32).astype(np.int64)
-        self.poly_select = _get(me.polygons, "select", npoly, 1, bool)
+        self.co = mesh_array(me.vertices, "co", np.float32, 3).astype(np.float64)
+        self.loop_vert = mesh_array(me.loops, "vertex_index", np.int32).astype(np.int64)
+        self.poly_start = mesh_array(me.polygons, "loop_start", np.int32).astype(np.int64)
+        self.poly_total = mesh_array(me.polygons, "loop_total", np.int32).astype(np.int64)
+        self.poly_mat = mesh_array(me.polygons, "material_index", np.int32).astype(np.int64)
+        self.poly_select = mesh_array(me.polygons, "select", bool)
         self.loop_poly = np.repeat(np.arange(npoly), self.poly_total)
-        nxt = np.arange(nl) + 1
-        if npoly:
-            nxt[self.poly_start + self.poly_total - 1] = self.poly_start
-        self.loop_next = nxt
+        self.loop_next = next_corners(nl, self.poly_start)
 
     def checksum(self):
         h = hashlib.blake2b(digest_size=16)
         for a in (self.co, self.loop_vert, self.poly_start, self.poly_mat):
-            h.update(np.ascontiguousarray(a).tobytes())
+            h.update(np.ascontiguousarray(a))
         return h.hexdigest()
 
     def face_island_sizes(self):
@@ -108,7 +116,7 @@ def read_uv(me, name=None):
     layer = layers.get(name) if name else layers.active
     if layer is None:
         return None
-    return _get(layer.data, "uv", len(me.loops), 2, np.float32).astype(np.float64)
+    return mesh_array(layer.data, "uv", np.float32, 2).astype(np.float64)
 
 
 def uv_keys(uv):
@@ -142,20 +150,18 @@ def components(n, a, b):
         lab = new
 
 
-def _csr(n, a, b, w=None):
+def _csr(n, a, b, w):
     src = np.concatenate([a, b])
     dst = np.concatenate([b, a])
     order = np.argsort(src, kind="stable")
     ptr = np.zeros(n + 1, np.int64)
     ptr[1:] = np.cumsum(np.bincount(src, minlength=n))
-    if w is None:
-        return ptr, dst[order]
     return ptr, dst[order], np.concatenate([w, w])[order]
 
 
 def _dijkstra(ptr, dst, w, sources, n, with_pred=False):
     dist = [math.inf] * n
-    pred = [-1] * n
+    pred = [-1] * n if with_pred else None
     ip, ds, ws = ptr.tolist(), dst.tolist(), w.tolist()
     heap = []
     for s in sources:
@@ -171,7 +177,8 @@ def _dijkstra(ptr, dst, w, sources, n, with_pred=False):
             nd = dd + ws[k]
             if nd < dist[y]:
                 dist[y] = nd
-                pred[y] = x
+                if with_pred:
+                    pred[y] = x
                 heapq.heappush(heap, (nd, y))
     if with_pred:
         return np.array(dist), np.array(pred, np.int64)
@@ -187,8 +194,17 @@ def _kdtree(co, verts):
 
 
 def _role_edges(md, face_role, roles):
-    loops = np.where(np.isin(face_role[md.loop_poly], roles))[0]
+    loops = np.flatnonzero(np.isin(face_role[md.loop_poly], roles))
     return md.loop_vert[loops], md.loop_vert[md.loop_next[loops]]
+
+
+def _group_min_indices(groups, values):
+    """First minimum per group, in group order. Stable ties matter at joints."""
+    order = np.lexsort((values, groups))
+    labels = groups[order]
+    first = np.ones(len(order), bool)
+    first[1:] = labels[1:] != labels[:-1]
+    return order[first]
 
 
 # --- material roles ----------------------------------------------------------
@@ -236,7 +252,7 @@ def resolve_face_slots(poly_mat, slot_roles, slot_names, face_sizes):
         sizes = None
         poly_mat = np.clip(poly_mat, 0, len(roles) - 1)
         for i in undecided:
-            faces = np.where(poly_mat == i)[0]
+            faces = np.flatnonzero(poly_mat == i)
             if not len(faces):
                 roles[i] = SKIP
                 continue
@@ -260,17 +276,19 @@ class Tree:
     tip_d = None      # per chain
     base_d = None     # per chain: distance where it starts (attaches)
     parent = None     # per chain, -1 for the trunk
+    fork_phase_candidates = None  # long chains starting near the detected trunk fork
     grow_on = None    # per chain: the chain it physically grows from (differs from
                       # parent only for crown stems made limbs, see _split_trunk)
     tip_vert = None   # per chain: its farthest vertex
     level = None      # per chain: 0 trunk, 1 limbs on the trunk, ...
+    limb = None       # first branch off the trunk, used by the B gradient
     root = 0          # trunk chain id, None for foliage without wood
     axis = None       # xy of the trunk base
     height = 1.0
     zmin = 0.0
     leaf_island = None   # per vertex, -1 for non-leaf vertices
     leaf_count = 0
-    phase_group = None   # foliage without wood: representative card for each card's G
+    phase_group = None   # G index per chain (-1 on trunk) or representative card on foliage
     foliage_ramp = None  # per vertex, normalized height within a freestanding card
     leaf_base = None     # per leaf island: vertex nearest to the bark
     leaf_host = None     # per leaf island: bark vertex it hangs on
@@ -288,7 +306,7 @@ def _surface_contacts(md, face_role, bark, island, max_gap):
     comes nearest to, weighted by the gap plus the way along that face.
     A low-poly trunk has its vertices a metre apart, so a branch touching it
     between two rings is far from any trunk vertex."""
-    faces = np.where(np.isin(face_role, WOOD))[0]
+    faces = np.flatnonzero(np.isin(face_role, WOOD))
     co = md.co
     starts = md.poly_start[faces].tolist()
     totals = md.poly_total[faces].tolist()
@@ -359,14 +377,13 @@ def _bridge_islands(co, bark, island, root_isl):
     while not all(reached):
         # A group of islands that only touch each other: link its closest
         # vertex to the reached part, then keep growing from there.
-        reached_isl = set(i for i in range(n_isl) if reached[i])
         best_link = None
         for i in range(n_isl):
             if reached[i]:
                 continue
             step = max(1, len(members[i]) // 64)
             for u in members[i][::step]:
-                found = kd.find(co[u], filter=lambda x: isl[x] in reached_isl)
+                found = kd.find(co[u], filter=lambda x: reached[isl[x]])
                 if found[1] is not None and (best_link is None or found[2] < best_link[0]):
                     best_link = (found[2], i, found[1], u)
         dist, i, v, u = best_link
@@ -386,8 +403,8 @@ def analyze(md, face_role, fork_ratio=0.5, min_branch=0.01, fork_angle=math.radi
     ba, bb = _role_edges(md, face_role, WOOD)
     bark_mask = np.zeros(nv, bool)
     bark_mask[ba] = True
-    bark_mask[bb] = True
-    bark = np.where(bark_mask)[0]
+    # Each face is a closed loop, so both edge columns cover the same vertices.
+    bark = np.flatnonzero(bark_mask)
     leaves = _group_leaves(tree, md, face_role)
     if not len(bark):
         if not len(leaves):
@@ -416,6 +433,7 @@ def analyze(md, face_role, fork_ratio=0.5, min_branch=0.01, fork_angle=math.radi
     tree.axis = co[sources, :2].mean(axis=0)
     tree.height = height
 
+    bark_lengths = np.linalg.norm(co[ba] - co[bb], axis=1)
     bridges = _bridge_islands(co, bark, island, root_isl)
     if bridges:
         contacts = _surface_contacts(md, face_role, bark, island, CONTACT_GAP * height)
@@ -429,32 +447,29 @@ def analyze(md, face_role, fork_ratio=0.5, min_branch=0.01, fork_angle=math.radi
         lv = np.array([l[1] for l in links], np.int64)
         lw = np.array([max(l[2], 1e-6) for l in links])
         ptr, dst, w = _csr(nv, np.concatenate([ba, lu]), np.concatenate([bb, lv]),
-                           np.concatenate([np.linalg.norm(co[ba] - co[bb], axis=1), lw]))
+                           np.concatenate([bark_lengths, lw]))
         d_all, pred = _dijkstra(ptr, dst, w, sources.tolist(), nv, with_pred=True)
-        order = bark[np.lexsort((d_all[bark], island[bark]))]
-        first = np.ones(len(order), bool)
-        first[1:] = island[order][1:] != island[order][:-1]
+        entries = bark[_group_min_indices(island[bark], d_all[bark])]
         weight = {}
         for u, v, wt in links:
             for key in ((u, v), (v, u)):
                 if wt < weight.get(key, math.inf):
                     weight[key] = wt
         bridges = []
-        for m in order[first].tolist():
+        for m in entries.tolist():
             u = int(pred[m])
             if island[m] != root_isl and u >= 0 and island[u] != island[m]:
                 bridges.append((u, m, weight[(u, m)]))
     tree.bridges = len(bridges)
     tree.bridge_pairs = np.array([(b[0], b[1]) for b in bridges], np.int64).reshape(-1, 2)
     if bridges:
-        bu = np.array([b[0] for b in bridges], np.int64)
-        bv = np.array([b[1] for b in bridges], np.int64)
+        bu, bv = tree.bridge_pairs.T
         bw = np.array([max(b[2], 1e-6) for b in bridges])
         ga, gb = np.concatenate([ba, bu]), np.concatenate([bb, bv])
-        gw = np.concatenate([np.linalg.norm(co[ba] - co[bb], axis=1), bw])
+        gw = np.concatenate([bark_lengths, bw])
     else:
         ga, gb = ba, bb
-        gw = np.linalg.norm(co[ba] - co[bb], axis=1)
+        gw = bark_lengths
     tree.graph = (ga, gb)  # bark edges and bridges
     ptr, dst, w = _csr(nv, ga, gb, gw)
     d = _dijkstra(ptr, dst, w, sources.tolist(), nv)
@@ -467,15 +482,14 @@ def analyze(md, face_role, fork_ratio=0.5, min_branch=0.01, fork_angle=math.radi
         if co[tip, 2] >= zmin + LEADER_MIN_HEIGHT * height:
             leader_tip = tip
     _merge_tree(tree, bark, ptr, dst, min_branch * height, leader_tip)
-    _split_trunk(tree, co, fork_ratio, fork_angle)
-    _levels(tree)
+    tree.fork_phase_candidates = _split_trunk(tree, co, fork_ratio, fork_angle)
+    _branch_groups(tree, co)
     # leaves never hang on bare (dead) bark, unless there is nothing else
-    la, lb = _role_edges(md, face_role, (BARK,))
     live = np.zeros(nv, bool)
-    live[la] = True
-    live[lb] = True
+    live[md.loop_vert[face_role[md.loop_poly] == BARK]] = True
     tree.bare = bark_mask & ~live
-    _hang_leaves(tree, md, leaves, bark[live[bark]] if live[bark].any() else bark)
+    live_bark = np.flatnonzero(live)
+    _hang_leaves(tree, md, leaves, live_bark if len(live_bark) else bark)
     return tree
 
 
@@ -556,7 +570,7 @@ def _merge_tree(tree, bark, ptr, dst, min_len, leader_tip=None):
     # Remaining comps: normally one (the bridges connect all bark).
     roots_left = [c[1] for c in comp.values()]
     chain = np.array(chain, np.int64)
-    alive_ids = np.where(np.array(alive))[0]
+    alive_ids = np.flatnonzero(alive)
     remap = np.full(len(alive), -1, np.int64)
     remap[alive_ids] = np.arange(len(alive_ids))
     chain[chain >= 0] = remap[chain[chain >= 0]]
@@ -581,19 +595,18 @@ def _split_trunk(tree, co, fork_ratio, fork_angle):
     A long side branch that goes sideways (a conifer's) is not a fork."""
     root = tree.root
     tree.grow_on = tree.parent.copy()
-    kids = np.where(tree.parent == root)[0]
+    kids = np.flatnonzero(tree.parent == root)
     if not len(kids) or fork_ratio <= 0:
         return
     top = tree.tip_d[root]
     cos_max = math.cos(fork_angle)
-    bark_z = co[tree.chain >= 0, 2]
-    z_limit = bark_z.min() + FORK_MAX_HEIGHT * tree.height
+    z_limit = tree.zmin + FORK_MAX_HEIGHT * tree.height
 
     def stem(c):
         """Long as the rest of the trunk and growing upward: a second stem."""
         if tree.tip_d[c] - tree.base_d[c] < fork_ratio * (top - tree.base_d[c]):
             return False
-        vs = np.where(tree.chain == c)[0]
+        vs = np.flatnonzero(tree.chain == c)
         base = co[vs[np.argmin(tree.d[vs])]]
         if base[2] > z_limit:
             return False
@@ -616,34 +629,61 @@ def _split_trunk(tree, co, fork_ratio, fork_angle):
     tree.parent[moved] = limb
     tree.grow_on[moved] = limb
     tree.tip_d[root] = fork
-    lower = np.where(tree.chain == root)[0]
+    lower = np.flatnonzero(tree.chain == root)
     tree.tip_vert[root] = lower[np.argmax(tree.d[lower])]
     # A crown often splits into several stems a little apart: stems that
     # leave the trunk's continuation just above the fork are limbs of
     # their own. They still grow on that continuation (grow_on), which
     # their blue starts from.
     zone = FORK_ZONE * tree.height
-    for c in np.where((tree.parent == limb) & (tree.base_d <= fork + zone))[0]:
+    for c in np.flatnonzero((tree.parent == limb) & (tree.base_d <= fork + zone)):
         if stem(c):
             tree.parent[c] = root
 
+    # A broad fork can form several junctions close together, on either arm.
+    # Large lateral arms leaving this fork need their own wind phase even
+    # when they do not qualify as upright stems for the blue bend gradient.
+    return ((tree.base_d >= fork) & (tree.base_d <= fork + zone)
+            & (tree.tip_d - tree.base_d >= fork_ratio * (top - tree.base_d)))
 
-def _levels(tree):
+
+def _branch_groups(tree, co):
+    """Resolve levels, bend limbs and phase owners together, parent first."""
     n = len(tree.tip_d)
     level = np.full(n, -1, np.int64)
-    level[tree.root] = 0
+    level[tree.parent < 0] = 0
+    limb = np.arange(n)
+    phase = np.arange(n)
+    candidates = tree.fork_phase_candidates
     for c in range(n):
         path = []
         x = c
-        while level[x] < 0 and tree.parent[x] >= 0:
+        while level[x] < 0:
             path.append(x)
             x = tree.parent[x]
-        base = level[x] if level[x] >= 0 else 0
-        for i, y in enumerate(reversed(path)):
-            level[y] = base + i + 1
-        if level[c] < 0:
-            level[c] = 0
+        for child in reversed(path):
+            parent = tree.parent[child]
+            level[child] = level[parent] + 1
+            if level[child] == 1:
+                continue
+            limb[child] = limb[parent]
+            # Only large arms of the fork can start another phase. Branches
+            # that left the trunk lower down keep their original group.
+            if (candidates is not None and candidates[child]
+                    and tree.base_d[limb[child]] >= tree.tip_d[tree.root]):
+                continue
+            phase[child] = phase[parent]
     tree.level = level
+    tree.limb = limb
+    # Rank the owners once. Changing the seed only changes their G values.
+    # Stable angular order keeps chain ID as the tie-breaker.
+    heads = np.flatnonzero(phase == np.arange(n))
+    heads = heads[heads != tree.root]
+    xy = co[tree.tip_vert[heads], :2] - tree.axis
+    angles = np.arctan2(xy[:, 1], xy[:, 0])
+    rank = np.full(n, -1, np.int64)
+    rank[heads[np.argsort(angles, kind="stable")]] = np.arange(len(heads))
+    tree.phase_group = rank[phase]
 
 
 def _group_leaves(tree, md, face_role):
@@ -780,10 +820,7 @@ def _hang_leaves(tree, md, leaves, bark):
         _c, idx, dist = kd.find(co[v])
         near_v[i] = idx
         near_d[i] = dist
-    order = np.lexsort((near_d, isl))
-    first = np.ones(len(order), bool)
-    first[1:] = isl[order][1:] != isl[order][:-1]
-    picks = order[first]
+    picks = _group_min_indices(isl, near_d)
     tree.leaf_base = leaves[picks]
     tree.leaf_host = near_v[picks]
     tree.leaf_near[leaves] = near_v
@@ -796,8 +833,7 @@ class PaintParams:
     # trunk stays at B = 0. B grows with distance along a limb (a branch on
     # the trunk) and everything growing on it reads the same function, so
     # the colour where a branch or a leaf attaches is exactly its parent's,
-    # for any curve. G is one value per limb: what one gradient of B runs
-    # along is one branch.
+    # for any curve. Large fork arms can have independent phases in G.
     bend_power = 2.0       # steepness of B: 1 is linear
     rigid_leafless = True  # branches carrying no leaves keep the B of their attachment
     group_seed = 0
@@ -810,17 +846,6 @@ class PaintParams:
     trunk_g = 1.0
     flutter_by_uv = True   # one stem per leaf card type, same R for corners at one UV point
     bark_flutter = 0.0
-
-
-def _limbs(tree):
-    """Per chain: its ancestor on level 1 (the trunk for the trunk)."""
-    limb = np.arange(len(tree.tip_d))
-    for c in range(len(limb)):
-        x = c
-        while tree.level[x] > 1:
-            x = tree.parent[x]
-        limb[c] = x
-    return limb
 
 
 def _leafy(tree):
@@ -857,9 +882,10 @@ class _Bend:
         min_len = max(p.bend_min_length * tree.height, 1e-6)
         # A leafless branch (and all it carries) is held at the B of the
         # point where the first leafless branch on its way attaches.
-        leafy = _leafy(tree)
         self.held_at = np.full(n, -1, np.int64)
+        leafy = None
         if p.rigid_leafless:
+            leafy = _leafy(tree)
             for c in np.lexsort((tree.level, tree.base_d)):
                 par = tree.grow_on[c]
                 if par < 0:
@@ -868,7 +894,7 @@ class _Bend:
                     self.held_at[c] = self.held_at[par]
                 elif not leafy[c]:
                     self.held_at[c] = c
-        limb = _limbs(tree)
+        limb = tree.limb
         sub = _subtree_tip(tree, leafy if (self.held_at >= 0).any() else None)
         self.base = tree.base_d[limb]
         self.span = np.maximum(sub[limb] - tree.base_d[limb], min_len)
@@ -894,51 +920,30 @@ def _phase_value(index, p):
     return p.group_low + (p.group_high - p.group_low) * ((offset + index * 0.6180339887498949) % 1.0)
 
 
-def _phases(tree, p):
-    """G per chain: one value per limb and everything it carries."""
-    n = len(tree.tip_d)
-    unit = _limbs(tree)
-    heads = sorted(set(unit.tolist()) - {tree.root})
-    # neighbours around the trunk get far-apart values
-    co_tip = tree.co_tip
-    ang = {h: math.atan2(co_tip[h][1] - tree.axis[1], co_tip[h][0] - tree.axis[0]) for h in heads}
-    heads.sort(key=lambda h: ang[h])
-    value = {tree.root: p.trunk_g}
-    for i, h in enumerate(heads):
-        value[h] = _phase_value(i, p)
-    return np.array([value[unit[c]] for c in range(n)])
-
-
-def _card_keys(md, uv, loops):
-    """One int per corner, equal for corners at the same UV point of the same
-    material: cards of different materials may share UVs, they are not copies."""
+def card_keys(md, uv, loops=slice(None)):
+    """Dense corner IDs and count of distinct (material, UV point) pairs."""
     pairs = np.stack([md.poly_mat[md.loop_poly[loops]], uv_keys(uv[loops])], axis=1)
-    _u, ids = np.unique(pairs, axis=0, return_inverse=True)
-    return ids.ravel().astype(np.int64)
+    unique, ids = np.unique(pairs, axis=0, return_inverse=True)
+    return ids.ravel(), len(unique)
 
 
-def _stems_by_uv(tree, md, face_role, uv, stems):
+def _stems_by_uv(tree, md, loops, keys, key_count):
     """One stem point per leaf card type: the UV point most copies of the card
     have nearest to the bark. Copies that have it use it as their stem."""
     lv = md.loop_vert
-    loops = np.where(face_role[md.loop_poly] == LEAF)[0]
-    keys = _card_keys(md, uv, loops)
+    stems = tree.leaf_base
     vkey = np.zeros(md.nv, np.int64)
     vkey[lv[loops]] = keys
     # card types: faces linked through the UV points they share
-    ukeys, kinv = np.unique(keys, return_inverse=True)
-    lab = components(md.npoly + len(ukeys), md.loop_poly[loops], md.npoly + kinv.ravel())
+    lab = components(md.npoly + key_count, md.loop_poly[loops], md.npoly + keys)
     n_isl = len(stems)
     card = np.full(n_isl, -1, np.int64)
     card[tree.leaf_island[lv[loops]]] = lab[md.loop_poly[loops]]
     # votes: (card, uv key of its current stem)
     pairs, counts = np.unique(np.stack([card, vkey[stems]], axis=1), axis=0, return_counts=True)
-    order = np.lexsort((-counts, pairs[:, 0]))
-    pairs = pairs[order]
-    first = np.ones(len(pairs), bool)
-    first[1:] = pairs[1:, 0] != pairs[:-1, 0]
-    win_card, win_key = pairs[first, 0], pairs[first, 1]
-    leaves = np.where(tree.leaf_island >= 0)[0]
+    winners = _group_min_indices(pairs[:, 0], -counts)
+    win_card, win_key = pairs[winners].T
+    leaves = np.flatnonzero(tree.leaf_island >= 0)
     isl = tree.leaf_island[leaves]
     pos = np.searchsorted(win_card, card[isl])
     hit = vkey[leaves] == win_key[np.clip(pos, 0, len(win_key) - 1)]
@@ -961,17 +966,13 @@ def compute_colors(tree, md, face_role, p, uv=None):
         return rgb, leaf
     co = md.co
     nv = md.nv
-    tree.co_tip = co[tree.tip_vert]
     bend = _Bend(tree, p)
-    gval = _phases(tree, p)
+    gval = np.where(tree.phase_group < 0, p.trunk_g, _phase_value(tree.phase_group, p))
 
-    vR = np.zeros(nv)
-    vG = np.zeros(nv)
     vB = np.zeros(nv)
-    bark = np.where(tree.chain >= 0)[0]
+    bark = np.flatnonzero(tree.chain >= 0)
     c = tree.chain[bark]
     vB[bark] = bend(c, tree.d[bark])
-    vG[bark] = gval[c]
     if p.rigid_leafless and tree.bare.any():
         # A connected piece of dead bark (a dry tip, a stub, dead twigs on
         # it, joined by welds or bridges) holds one blue: the one of the
@@ -979,25 +980,28 @@ def compute_colors(tree, md, face_role, p, uv=None):
         ga, gb = tree.graph
         keep = tree.bare[ga] & tree.bare[gb]
         lab = components(nv, ga[keep], gb[keep])
-        dead = np.where(tree.bare)[0]
-        order = np.lexsort((tree.d[dead], lab[dead]))
-        first = np.ones(len(order), bool)
-        first[1:] = lab[dead][order][1:] != lab[dead][order][:-1]
-        heads = dead[order[first]]
+        dead = np.flatnonzero(tree.bare)
+        heads = dead[_group_min_indices(lab[dead], tree.d[dead])]
         head_of = np.full(nv, -1, np.int64)
         head_of[lab[heads]] = heads
         h = head_of[lab[dead]]
         vB[dead] = bend(tree.chain[h], tree.d[h])
-    vR[bark] = p.bark_flutter
+    lv = md.loop_vert
+    rgb = np.zeros((md.nl, 3))
+    wood = np.isin(loop_role, WOOD)
+    wood_verts = lv[wood]
+    rgb[wood, 0] = p.bark_flutter
+    rgb[wood, 1] = gval[tree.chain[wood_verts]]
+    rgb[wood, 2] = vB[wood_verts]
 
-    lR = np.zeros(nv)
-    lG = np.zeros(nv)
-    lB = np.zeros(nv)
-    leaves = np.where(tree.leaf_island >= 0)[0]
-    stems = tree.leaf_base
+    leaves = np.flatnonzero(tree.leaf_island >= 0)
     if len(leaves):
-        if p.flutter_by_uv and uv is not None:
-            stems = _stems_by_uv(tree, md, face_role, uv, stems)
+        loops = np.flatnonzero(loop_role == LEAF)
+        stems = tree.leaf_base
+        by_uv = p.flutter_by_uv and uv is not None
+        if by_uv:
+            keys, count = card_keys(md, uv, loops)
+            stems = _stems_by_uv(tree, md, loops, keys, count)
         isl = tree.leaf_island[leaves]
         stem = stems[isl]
         host = tree.leaf_near[stem]
@@ -1005,27 +1009,18 @@ def compute_colors(tree, md, face_role, p, uv=None):
         dh = tree.d[host]
         dist = np.linalg.norm(co[leaves] - co[stem], axis=1)
         # at the stem both equal the bark vertex the leaf hangs on
-        lB[leaves] = bend(hc, dh + p.leaf_ramp * dist)
-        lG[leaves] = gval[hc]
+        leaf_rgb = np.empty((nv, 3))
+        leaf_rgb[leaves, 2] = bend(hc, dh + p.leaf_ramp * dist)
+        leaf_rgb[leaves, 1] = gval[hc]
         rmax = np.zeros(len(stems))
         np.maximum.at(rmax, isl, dist)
-        lR[leaves] = (dist / np.maximum(rmax[isl], 1e-9)) ** p.flutter_power
-
-    lv = md.loop_vert
-    rgb = np.zeros((md.nl, 3))
-    is_bark = np.isin(loop_role, WOOD)
-    is_leaf = loop_role == LEAF
-    rgb[is_bark] = np.stack([vR[lv[is_bark]], vG[lv[is_bark]], vB[lv[is_bark]]], axis=1)
-    rgb[is_leaf] = np.stack([lR[lv[is_leaf]], lG[lv[is_leaf]], lB[lv[is_leaf]]], axis=1)
-
-    if p.flutter_by_uv and uv is not None and is_leaf.any():
-        idx = np.where(is_leaf)[0]
-        inv = _card_keys(md, uv, idx)
-        mean = np.bincount(inv, weights=rgb[idx, 0]) / np.bincount(inv)
-        rgb[idx, 0] = mean[inv]
-    if len(leaves):
+        leaf_rgb[leaves, 0] = (dist / np.maximum(rmax[isl], 1e-9)) ** p.flutter_power
+        rgb[loops] = leaf_rgb[lv[loops]]
+        if by_uv:
+            mean = np.bincount(keys, weights=rgb[loops, 0]) / np.bincount(keys)
+            rgb[loops, 0] = mean[keys]
         # the stem never flutters: it must stay on the branch
-        rgb[is_leaf & np.isin(lv, stems), 0] = 0.0
+        rgb[loops[np.isin(lv[loops], stems)], 0] = 0.0
 
     return np.clip(rgb, 0.0, 1.0), loop_role != SKIP
 

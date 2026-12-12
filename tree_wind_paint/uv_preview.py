@@ -24,9 +24,9 @@ from mathutils import Vector
 from mathutils.geometry import tessellate_polygon
 
 from . import analysis
-from .colors import CHANNEL_INDEX, TEMP_ATTR, isolated, wind_attribute
+from .colors import isolated, read_elements
 from .ops_autopaint import slot_roles
-from .ops_uv import mesh_arrays, scope_corners
+from .ops_uv import mesh_arrays, scope_corners, uv_target
 
 WIRE = (0.05, 0.5, 1.0, 0.9)
 
@@ -45,13 +45,10 @@ class _Data:
 
     def __init__(self, context, ob, s):
         me = ob.data
-        iso = isolated(me)
-        attr = me.color_attributes.get(TEMP_ATTR) if iso else wind_attribute(me)
+        attr, self.grey, self.channel = uv_target(me, s)
         if attr is None:
             raise ValueError("no colours")
         self.mesh = me.as_pointer()
-        self.grey = bool(iso)
-        self.channel = 0 if iso else CHANNEL_INDEX[s.gradient_channel]
         self.point_domain = attr.domain == 'POINT'
         name = attr.name   # now: mesh_arrays rewrites the layers in Edit Mode
         with mesh_arrays(ob) as src:
@@ -60,22 +57,19 @@ class _Data:
             md = analysis.MeshData(src)
             if uv is None or layer is None or len(uv) != md.nl:
                 raise ValueError("no UVs")
-            count = len(layer.data)
-            buf = np.empty(count * 4, np.float32)
-            layer.data.foreach_get("color_srgb", buf)
-            mask = scope_corners(context, ob, me, md, uv, 'ALL', None)
+            rgba = read_elements(layer)
+            mask = scope_corners(context, ob, src, md, uv, 'ALL', None)
         if mask is None or not mask.any():
             raise ValueError("nothing shown")
-        rgba = buf.reshape(count, 4)
         self.vals = (rgba[:, :3].mean(axis=1) if self.grey else rgba[:, self.channel]).astype(np.float64)
 
-        loops = np.where(mask)[0]
-        keys, first, inv = np.unique(analysis.uv_keys(uv[loops]), return_index=True, return_inverse=True)
+        loops = np.flatnonzero(mask)
+        keys, first, inv, self.count = np.unique(
+            analysis.uv_keys(uv[loops]), return_index=True, return_inverse=True, return_counts=True)
         self.inv = inv.ravel()
         self.npts = npts = len(keys)
-        self.points = np.ascontiguousarray(uv[loops][first], np.float32)
+        self.points = np.ascontiguousarray(uv[loops[first]], np.float32)
         self.elem = md.loop_vert[loops] if self.point_domain else loops
-        self.count = np.maximum(np.bincount(self.inv, minlength=npts), 1)
         point = np.full(md.nl, -1, np.int64)
         point[loops] = self.inv
 
@@ -84,7 +78,7 @@ class _Data:
         start, total = md.poly_start[whole], md.poly_total[whole]
         tris = _uv_triangles(self.points, point, start, total)
         self.tris = np.ascontiguousarray(_unique_rows(tris, npts), np.int32)
-        face_loops = np.where(whole[md.loop_poly])[0]
+        face_loops = np.flatnonzero(whole[md.loop_poly])
         a, b = point[face_loops], point[md.loop_next[face_loops]]
         edges = np.stack([np.minimum(a, b), np.maximum(a, b)], axis=1)
         self.edges = np.ascontiguousarray(_unique_rows(edges, npts), np.int32)
@@ -94,10 +88,6 @@ class _Data:
     def matches(self, ob, grey, channel, count):
         return (self.mesh == ob.data.as_pointer() and self.grey == grey and self.channel == channel
                 and len(self.vals) == count)
-
-    def set_values(self, idx, values):
-        self.vals[idx] = values
-        self._fill = None
 
     def draw(self, opacity):
         if not len(self.tris):
@@ -165,11 +155,9 @@ def _unique_rows(rows, n):
     """Unique rows of an int array with values below n (2 or 3 columns)."""
     if not len(rows):
         return rows
-    if n > 2_000_000:   # the packed key would not fit 64 bits
+    if n ** rows.shape[1] > np.iinfo(np.intp).max:
         return np.unique(rows, axis=0)
-    key = rows[:, 0]
-    for k in range(1, rows.shape[1]):
-        key = key * n + rows[:, k]
+    key = np.ravel_multi_index(rows.T, (n,) * rows.shape[1])
     return rows[np.unique(key, return_index=True)[1]]
 
 
@@ -244,14 +232,13 @@ def push(ob, grey, channel, count, idx, values):
     """A brush stroke changed these colour elements (of count in all)."""
     data = STATE["data"]
     if data is not None and not STATE["dirty"] and data.matches(ob, grey, channel, count):
-        data.set_values(idx, values)
+        data.vals[idx] = values
+        data._fill = None
 
 
-def mark_dirty():
-    STATE["dirty"] = True
-
-
-def redraw(context):
+def redraw(context, *, rebuild=False):
+    if rebuild:
+        STATE["dirty"] = True
     screen = getattr(context, "screen", None)
     for area in screen.areas if screen else ():
         if area.type == 'IMAGE_EDITOR':

@@ -7,7 +7,7 @@ import bpy
 import numpy as np
 
 from . import analysis, bake_ao, crown_ao
-from .colors import (BRANCHES_ATTR, ObjectMode, isolated, preview, read_corners, remember_wind_attribute,
+from .colors import (BRANCHES_ATTR, object_mode, isolated, preview, read_corners, remember_wind_attribute,
                      set_active, show_colors, wind_attribute, write_channels)
 from .translations import iface_
 
@@ -110,7 +110,7 @@ class TREEWIND_OT_auto_paint(bpy.types.Operator):
             return {'CANCELLED'}
         t0 = time.perf_counter()
         ao_error = None
-        with ObjectMode(ob):
+        with object_mode(ob):
             me = ob.data
             md = analysis.MeshData(me)
             try:
@@ -171,7 +171,7 @@ class TREEWIND_OT_show_structure(bpy.types.Operator):
             # it would make its helper active and the brush would paint there
             self.report({'ERROR'}, iface_("Apply or cancel the channel being painted first"))
             return {'CANCELLED'}
-        with ObjectMode(ob):
+        with object_mode(ob):
             me = ob.data
             md = analysis.MeshData(me)
             try:
@@ -185,7 +185,7 @@ class TREEWIND_OT_show_structure(bpy.types.Operator):
                 lc = np.where(loop_role == analysis.LEAF, tree.leaf_island[md.loop_vert], -1)
                 pal = rng.uniform(0.15, 1.0, (tree.leaf_count, 3))[tree.phase_group]
             else:
-                leaves = np.where(tree.leaf_island >= 0)[0]
+                leaves = np.flatnonzero(tree.leaf_island >= 0)
                 leaf_chain = np.full(md.nv, -1, np.int64)
                 leaf_chain[leaves] = tree.chain[tree.leaf_host[tree.leaf_island[leaves]]]
                 lc = np.where(loop_role == analysis.LEAF, leaf_chain[md.loop_vert], tree.chain[md.loop_vert])
