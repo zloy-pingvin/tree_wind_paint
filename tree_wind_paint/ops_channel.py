@@ -36,8 +36,7 @@ def _drop_temp(me):
     src = me.get(ISO_SRC_KEY)
     drop_helper(me, TEMP_ATTR)
     for key in (ISO_SRC_KEY, ISO_CH_KEY):
-        if key in me:
-            del me[key]
+        me.pop(key, None)
     if src:
         set_active(me, src)
 

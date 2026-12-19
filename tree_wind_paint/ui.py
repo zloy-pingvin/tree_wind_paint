@@ -49,41 +49,40 @@ def _edit_face_sizes(bm):
 
 
 @lru_cache(maxsize=1)
-def _foliage_only(me, roles, names, edit_mode):
+def _mesh_info(me, slots, edit_mode, reeds, need_center):
+    """Share the material pass between Settings and the crown pivot overlay."""
+    if reeds and not need_center:
+        return None, None
+    roles, names = slots
     if edit_mode:
         bm = bmesh.from_edit_mesh(me)
         materials = np.fromiter((f.material_index for f in bm.faces), dtype=np.int32)
-        resolved = analysis.resolve_face_slots(materials, roles, names, lambda: _edit_face_sizes(bm))
     else:
-        materials = analysis.mesh_array(me.polygons, "material_index", np.int32)
-        resolved = analysis.resolve_face_slots(materials, roles, names,
-                                               lambda: analysis.MeshData(me).face_island_sizes())
-    used = {resolved[i] for i in np.unique(np.clip(materials, 0, len(resolved) - 1))}
-    return analysis.LEAF in used and used.isdisjoint(analysis.WOOD)
+        md = analysis.MeshData(me) if need_center else None
+        materials = md.poly_mat if md else analysis.mesh_array(me.polygons, "material_index", np.int32)
 
+    def sizes():
+        return _edit_face_sizes(bm) if edit_mode else (md or analysis.MeshData(me)).face_island_sizes()
 
-def phase_gap_available(ob):
-    roles, names = slot_roles(ob)
-    return _foliage_only(ob.data, tuple(roles), tuple(names), ob.data.is_editmode)
-
-
-@lru_cache(maxsize=1)
-def _auto_crown_center(me, roles, names, edit_mode):
+    link = None
+    if reeds:
+        resolved = [analysis.SKIP if r == 'SKIP' else analysis.LEAF for r in roles] or [analysis.LEAF]
+    else:
+        resolved = analysis.resolve_face_slots(materials, roles, names, sizes)
+    faces = np.take(resolved, materials, mode='clip')
+    if analysis.LEAF not in faces:
+        return None, None
+    if not reeds:
+        link = "card_gap" if np.isin(faces, analysis.WOOD).any() else "phase_gap"
+    if not need_center:
+        return link, None
+    leaf = faces == analysis.LEAF
     if edit_mode:
-        bm = bmesh.from_edit_mesh(me)
-        slots = np.fromiter((f.material_index for f in bm.faces), dtype=np.int32)
-        resolved = analysis.resolve_face_slots(slots, roles, names, lambda: _edit_face_sizes(bm))
-        leaf = np.asarray(resolved)[np.clip(slots, 0, len(resolved) - 1)] == analysis.LEAF
         coords = np.asarray([v.co[:] for f, use in zip(bm.faces, leaf) if use for v in f.verts])
     else:
-        md = analysis.MeshData(me)
-        resolved = analysis.resolve_roles(md, roles, names)
-        leaf = analysis.face_roles(md, resolved) == analysis.LEAF
         coords = md.co[md.loop_vert[leaf[md.loop_poly]]]
-    if len(coords):
-        center, _ = crown_ao.crown_frame(coords)
-        return Vector(center)
-    return None
+    center, _ = crown_ao.crown_frame(coords)
+    return link, Vector(center)
 
 
 def crown_pivot_points(context):
@@ -93,8 +92,7 @@ def crown_pivot_points(context):
     ob = _mesh(context)
     if ob is None:
         return None
-    roles, names = slot_roles(ob)
-    center = _auto_crown_center(ob.data, tuple(roles), tuple(names), ob.data.is_editmode)
+    _, center = _mesh_info(ob.data, slot_roles(ob), ob.data.is_editmode, ob.tree_wind_structure == 'REEDS', True)
     if center is None:
         return None
     return ob.matrix_world @ center, ob.matrix_world @ (center + Vector(ob.tree_wind_crown_offset))
@@ -147,8 +145,7 @@ def mesh_update(_scene, depsgraph):
 
 @persistent
 def reset_mesh_cache(*_args):
-    _foliage_only.cache_clear()
-    _auto_crown_center.cache_clear()
+    _mesh_info.cache_clear()
 
 
 def channel_toggles(layout, s, names, chans="RGB"):
@@ -180,7 +177,8 @@ def uv_copy_controls(layout, settings, iso):
 def channel_prop(layout, s, name, ch, *, slider=False):
     """A setting marked with the icon of the channel it acts on."""
     row = layout.row()
-    row.label(text="", icon=ICON[ch])
+    for channel in ch:
+        row.label(text="", icon=ICON[channel])
     row.prop(s, name, slider=slider)
 
 
@@ -221,7 +219,7 @@ class TREEWIND_PT_main(bpy.types.Panel):
             split.prop(mat, "tree_wind_role", text="")
             if mat.tree_wind_role == 'AUTO':
                 # what Auto picked, under the drop-down so it is not cut off
-                guess = analysis.guess_role_by_name(mat.name)
+                guess = None if ob.tree_wind_structure == 'REEDS' else analysis.guess_role_by_name(mat.name)
                 hint = box.split(factor=0.5)
                 hint.label(text="")
                 hint.active = False
@@ -254,7 +252,8 @@ class TREEWIND_PT_main(bpy.types.Panel):
         big.operator("tree_wind.auto_paint", icon='BRUSH_DATA')
         row = col.row(align=True)
         row.operator("tree_wind.show_wind", icon='OUTLINER_OB_FORCE_FIELD')
-        row.operator("tree_wind.show_structure", icon='OUTLINER_OB_EMPTY')
+        label = "Show Stems" if ob.tree_wind_structure == 'REEDS' else "Show Branches"
+        row.operator("tree_wind.show_structure", text=label, icon='OUTLINER_OB_EMPTY')
 
 
 def _mesh_poll(cls, context):
@@ -274,14 +273,20 @@ class TREEWIND_PT_settings(bpy.types.Panel):
     def draw(self, context):
         s = context.scene.tree_wind
         col = self.layout.column(align=True)
+        ob = context.active_object
+        reeds = ob.tree_wind_structure == 'REEDS'
+        link, _ = _mesh_info(ob.data, slot_roles(ob), ob.data.is_editmode, reeds, s.leaf_ao == 'CROWN_CENTER')
         channel_prop(col, s, "flutter_power", 'R')
+        if link == "card_gap":
+            channel_prop(col, s, "card_gap", 'R')
         channel_prop(col, s, "group_seed", 'G')
-        if phase_gap_available(context.active_object):
+        if link == "phase_gap":
             channel_prop(col, s, "phase_gap", 'G')
         channel_prop(col, s, "bend_power", 'B')
-        channel_prop(col, s, "rigid_leafless", 'B')
+        if not reeds:
+            channel_prop(col, s, "rigid_leafless", 'B')
         channel_prop(col, s, "ao_distance", 'A')
-        channel_prop(col, s, "ground_height", 'A')
+        channel_prop(col, s, "ground_height", 'RA' if reeds else 'A')
         channel_prop(col, s, "leaf_ao", 'A')
         if s.leaf_ao == 'CROWN_CENTER':
             col.label(text="Crown Pivot Offset", icon=ICON['A'])
@@ -306,6 +311,11 @@ class TREEWIND_PT_structure(bpy.types.Panel):
     def draw(self, context):
         s = context.scene.tree_wind
         col = self.layout.column()
+        ob = context.active_object
+        col.row(align=True).prop(ob, "tree_wind_structure", expand=True)
+        if ob.tree_wind_structure == 'REEDS':
+            col.label(text="B starts at the object origin", icon='OBJECT_ORIGIN')
+            return
         col.use_property_split = True
         col.use_property_decorate = False
         col.prop(s, "fork_ratio")

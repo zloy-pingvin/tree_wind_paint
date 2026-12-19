@@ -31,6 +31,18 @@ ru_RU = {
     # --- panels -------------------------------------------------------------
     ("*", "Tree Wind"): "Ветер дерева",
     ("*", "Tree Structure"): "Структура дерева",
+    ("*", "Tree"): "Дерево",
+    ("*", "Reeds"): "Тростник",
+    ("*", "Trees, shrubs and grass cards"): "Деревья, кусты и карточки травы",
+    ("*", "Separate upright stems with leaves and seed heads. "
+          "Bend increases along local Z from the object origin to the tallest stem tip"):
+        "Отдельные стебли с листьями и початками. Изгиб нарастает вдоль локальной оси Z "
+        "от точки привязки объекта до верхушки самого высокого стебля",
+    ("*", "B starts at the object origin"): "B от точки привязки объекта",
+    (_OP, "Show Stems"): "Показать стебли",
+    ("*", "No upright stems found. Use Auto for mixed materials or Bark for stems"):
+        "Стебли не найдены. Задайте «Авто» для общего материала или «Кора» для стеблей",
+    ("*", "Painted {:s} on {:d} stems"): "Окрашены каналы {:s}. Стеблей — {:d}",
     (_OP, "Reset Settings"): "Сбросить настройки",
     ("*", "Restore the Auto Paint and Tree Structure defaults for this scene. "
           "Use Auto Paint to apply them to a mesh"):
@@ -130,9 +142,10 @@ ru_RU = {
     ("*", "How far occluders count, as a share of tree height"):
         "На каком расстоянии учитываются затеняющие части, доля высоты дерева",
     ("*", "Ground Gradient"): "Градиент от земли",
-    ("*", "Up to this share of tree height the alpha darkens toward the ground "
-          "(0: no ground gradient)"):
-        "До этой доли высоты дерева альфа темнеет к земле (0 — без градиента)",
+    ("*", "Ground fade as a fraction of plant height. In Reeds, a leaf that dips below the object "
+          "origin has no flutter, even at zero fade. AO follows actual height and halves at the origin"):
+        "Высота градиента в долях высоты растения. Если часть листа тростника ниже пивота, R равен нулю "
+        "на всём листе даже при отключённом градиенте. AO зависит от высоты и у пивота уменьшается вдвое",
     ("*", "AO bake failed: {:s}"): "Не удалось запечь AO: {:s}",
     ("*", "Preview: turn on RGB for export"): "Превью: для экспорта включи RGB",
     ("*", "Channel view: Object Mode only"): "Показ каналов: только Object Mode",
@@ -247,8 +260,8 @@ ru_RU = {
     ("*", "Darken leaves toward the center of the foliage bounds"):
         "Затемнять листья к центру кроны с учётом её ширины и высоты",
     ("*", "Leaf AO Black Point"): "Точка чёрного AO листьев",
-    ("*", "Minimum leaf alpha after Auto Paint: lifts black to this value and keeps white at 1"):
-        "Минимальная альфа листвы после автопокраски. Чёрный поднимается до этого значения, белый остаётся белым",
+    ("*", "Lift black to this value and keep white at 1. In Reeds, Ground Gradient applies afterwards"):
+        "Чёрный осветляется до этого значения, белый остаётся белым. У тростника градиент от земли применяется после этого",
     ("*", "The baked ambient occlusion, as on the bark"): "Запечённое затенение, как на коре",
     ("*", "Alpha 1: no shading on leaves"): "Альфа 1: без затенения листьев",
     ("*", "From Red"): "Из красного",
@@ -332,6 +345,13 @@ ru_RU = {
         "Расстояние задано в локальных единицах Blender. При нуле вершины должны точно совпадать",
     ("*", "Shuffles the green values"): "Перемешивает значения зелёного",
     ("*", "Flutter Curve"): "Кривая дрожания",
+    ("*", "Card Link Distance"): "Дистанция связи карточек",
+    ("*", "Maximum gap from a card base to another card's edge in local mesh units. "
+          "Zero keeps direct contacts only. Linked cards inherit RGB at the joint.\n"
+          "Requires foliage and wood. Run Auto Paint to update"):
+        "Максимальный зазор от основания карточки до ребра другой карточки в локальных единицах меша. "
+        "При нуле учитываются только касания. В точке соединения карточка наследует RGB.\n"
+        "Работает на мешах с листвой и древесиной. Для пересчёта нажмите «Автопокраска»",
     ("*", "Steepness of the red gradient from the leaf stem to its tip"):
         "Крутизна красного градиента от черенка листа к кончику",
     ("*", "Fork Ratio"): "Порог развилки",

@@ -56,13 +56,12 @@ def set_active(me, name):
         attrs.active_color = attr
 
 
-def wind_attribute(me, create=False):
+def wind_attribute(me, create=False, *, remember=False):
     """The colour attribute that holds the wind colours.
 
     The active colour attribute unless it is one of our helpers, then the one
-    painted last, then any other. Read-only (safe in draw()) unless
-    create=True: then a byte corner attribute is added when there is none,
-    and the result is remembered on the mesh. Only operators may pass it.
+    painted last, then any other. Only operators may remember the result
+    or create a missing byte corner attribute. Creating also remembers it.
     """
     attrs = me.color_attributes
     iso = isolated(me)
@@ -78,24 +77,14 @@ def wind_attribute(me, create=False):
             found = attrs[stored]
     if found is None:
         found = next((a for a in attrs if not a.name.startswith(HELPER_PREFIX)), None)
-    if not create:
-        return found
-    if found is None:
+    if create and found is None:
         found = attrs.new(DEFAULT_ATTR, 'BYTE_COLOR', 'CORNER')
         buf = np.zeros((len(found.data), 4), np.float32)
         buf[:, 3] = 1.0
         found.data.foreach_set("color_srgb", buf.ravel())
         attrs.active_color = found
         attrs.render_color_index = attrs.active_color_index
-    if me.get(WIND_ATTR_KEY) != found.name:
-        me[WIND_ATTR_KEY] = found.name
-    return found
-
-
-def remember_wind_attribute(me):
-    """Store the current wind attribute's name (operators only, not draw())."""
-    found = wind_attribute(me)
-    if found is not None and me.get(WIND_ATTR_KEY) != found.name:
+    if (remember or create) and found is not None and me.get(WIND_ATTR_KEY) != found.name:
         me[WIND_ATTR_KEY] = found.name
     return found
 
@@ -261,7 +250,7 @@ def preview(context):
     me = ob.data
     if isolated(me):
         return
-    attr = remember_wind_attribute(me)
+    attr = wind_attribute(me, remember=True)
     if attr is None:
         return
     name = attr.name

@@ -16,7 +16,7 @@ Everything here works on plain numpy arrays read from a mesh in object mode:
 - the trunk chain is cut at the first fork whose side chain is about as long
   as the rest of the trunk, so a crown that splits into limbs gets one limb
   per chain instead of the longest limb counting as trunk;
-- leaf cards (islands of leaf faces) hang on the nearest bark vertex.
+- leaf cards attach to wood or to an edge of another card.
 
 Colour values are produced in display (sRGB) space, which is what the bytes
 of a byte colour attribute hold and what FBX exports by default.
@@ -26,9 +26,13 @@ import hashlib
 import heapq
 import itertools
 import math
+import re
 
 import numpy as np
+from mathutils import Vector
 from mathutils.bvhtree import BVHTree
+from mathutils.geometry import intersect_point_line
+from mathutils.interpolate import poly_3d_calc
 from mathutils.kdtree import KDTree
 
 # BARE: bark of dead or leafless branches; part of the tree's structure, but
@@ -47,6 +51,11 @@ BARK_WORDS = ("bark", "trunk", "branch", "wood", "stem", "кора", "ствол
 LEAF_ISLAND_MAX_VERTS = 64
 # Default maximum vertex gap in mesh-local Blender units for sharing a foliage-only G phase.
 DEFAULT_PHASE_GAP = 0.005
+# Additional stem-to-edge tolerance on trees, in local mesh units.
+DEFAULT_CARD_GAP = 0.0
+# Isolated cards often overlap at their bases. Only the first fifth
+# of a parent card can be a shared base.
+CARD_BASE_FRACTION = 0.2
 
 UV_KEY_STEP = 1e-5
 
@@ -99,10 +108,12 @@ class MeshData:
         self.loop_poly = np.repeat(np.arange(npoly), self.poly_total)
         self.loop_next = next_corners(nl, self.poly_start)
 
-    def checksum(self):
+    def checksum(self, uv=None):
         h = hashlib.blake2b(digest_size=16)
         for a in (self.co, self.loop_vert, self.poly_start, self.poly_mat):
             h.update(np.ascontiguousarray(a))
+        if uv is not None:
+            h.update(np.ascontiguousarray(uv))
         return h.hexdigest()
 
     def face_island_sizes(self):
@@ -150,12 +161,17 @@ def components(n, a, b):
         lab = new
 
 
+def _group_order(groups, count):
+    """Stable order and slice boundaries for each group, including empty ones."""
+    bounds = np.empty(count + 1, np.int64)
+    bounds[0] = 0
+    np.cumsum(np.bincount(groups, minlength=count), out=bounds[1:])
+    return np.argsort(groups, kind="stable"), bounds
+
+
 def _csr(n, a, b, w):
-    src = np.concatenate([a, b])
+    order, ptr = _group_order(np.concatenate([a, b]), n)
     dst = np.concatenate([b, a])
-    order = np.argsort(src, kind="stable")
-    ptr = np.zeros(n + 1, np.int64)
-    ptr[1:] = np.cumsum(np.bincount(src, minlength=n))
     return ptr, dst[order], np.concatenate([w, w])[order]
 
 
@@ -215,7 +231,7 @@ def guess_role_by_name(name):
         return LEAF
     if any(w in low for w in BARE_WORDS):
         return BARE
-    if any(w in low for w in BARK_WORDS):
+    if any(w in low for w in BARK_WORDS) or re.search(r"(?<![a-z])limbs?(?![a-z])", low):
         return BARK
     return None
 
@@ -264,7 +280,7 @@ def resolve_face_slots(poly_mat, slot_roles, slot_names, face_sizes):
 
 
 def face_roles(md, roles):
-    return np.asarray(roles, np.int64)[np.clip(md.poly_mat, 0, len(roles) - 1)]
+    return np.take(roles, md.poly_mat, mode='clip')
 
 
 # --- structure ---------------------------------------------------------------
@@ -290,14 +306,27 @@ class Tree:
     leaf_count = 0
     phase_group = None   # G index per chain (-1 on trunk) or representative card on foliage
     foliage_ramp = None  # per vertex, normalized height within a freestanding card
+    reed_height = None   # tallest stem above the object origin, shared by bend and ground AO
+    reed_flutter_z = None  # highest point reached along each blade from its attachment
+    reed_bend = None     # local Z above the pivot, normalized to the tallest stalk
+    reed_contacts = ()   # blade vertices, stem polygon, interpolation weights
     leaf_base = None     # per leaf island: vertex nearest to the bark
     leaf_host = None     # per leaf island: bark vertex it hangs on
     leaf_near = None     # per vertex: nearest bark vertex of a leaf vertex, -1 elsewhere
+    leaf_joints = ()     # (corners, stem vertex, parent edge or None), parents first
+    card_uv = None       # UVs, corner keys and stems shared by joint detection and paint
     bare = None          # per vertex: bark of the BARE role only (dead branches)
     graph = None         # (a, b): bark edges plus bridges
     bridges = 0
     bridge_pairs = None  # (n, 2): parent-side vertex, entry vertex of a loose bark piece
     island = None        # per vertex: bark island id, -1 elsewhere
+
+
+def _surface(md, faces):
+    starts = md.poly_start[faces].tolist()
+    totals = md.poly_total[faces].tolist()
+    polys = [md.loop_vert[s:s + t].tolist() for s, t in zip(starts, totals)]
+    return BVHTree.FromPolygons(md.co.tolist(), polys), polys
 
 
 def _surface_contacts(md, face_role, bark, island, max_gap):
@@ -308,10 +337,7 @@ def _surface_contacts(md, face_role, bark, island, max_gap):
     between two rings is far from any trunk vertex."""
     faces = np.flatnonzero(np.isin(face_role, WOOD))
     co = md.co
-    starts = md.poly_start[faces].tolist()
-    totals = md.poly_total[faces].tolist()
-    polys = [md.loop_vert[s:s + t].tolist() for s, t in zip(starts, totals)]
-    bvh = BVHTree.FromPolygons(co.tolist(), polys, all_triangles=False)
+    bvh, polys = _surface(md, faces)
     face_isl = island[md.loop_vert[md.poly_start[faces]]].tolist()
     isl = island.tolist()
     links = []
@@ -393,7 +419,7 @@ def _bridge_islands(co, bark, island, root_isl):
 
 
 def analyze(md, face_role, fork_ratio=0.5, min_branch=0.01, fork_angle=math.radians(40.0),
-            phase_gap=DEFAULT_PHASE_GAP):
+            phase_gap=DEFAULT_PHASE_GAP, card_gap=DEFAULT_CARD_GAP, uv=None, reed_roles=None):
     """Build the Tree for a mesh. min_branch is a fraction of tree height,
     fork_angle in radians."""
     tree = Tree()
@@ -413,8 +439,11 @@ def analyze(md, face_role, fork_ratio=0.5, min_branch=0.01, fork_angle=math.radi
         tree.level = np.empty(0, np.int64)
         tree.zmin = float(co[leaves, 2].min())
         tree.height = max(float(np.ptp(co[leaves, 2])), 1e-6)
-        tree.phase_group = _foliage_phase_groups(tree, md, leaves, phase_gap)
-        tree.foliage_ramp = _foliage_ramp(tree, md, leaves)
+        if reed_roles is not None:
+            _reeds(tree, md, leaves, reed_roles)
+        else:
+            tree.phase_group = _foliage_phase_groups(tree, md, leaves, phase_gap)
+            tree.foliage_ramp = _foliage_ramp(tree, md, leaves)
         return tree
 
     lab = components(nv, ba, bb)
@@ -489,7 +518,7 @@ def analyze(md, face_role, fork_ratio=0.5, min_branch=0.01, fork_angle=math.radi
     live[md.loop_vert[face_role[md.loop_poly] == BARK]] = True
     tree.bare = bark_mask & ~live
     live_bark = np.flatnonzero(live)
-    _hang_leaves(tree, md, leaves, live_bark if len(live_bark) else bark)
+    _hang_leaves(tree, md, face_role, leaves, live_bark if len(live_bark) else bark, card_gap, uv)
     return tree
 
 
@@ -787,14 +816,19 @@ def _foliage_phase_groups(tree, md, leaves, phase_gap):
     return np.array([root(i) for i in range(tree.leaf_count)], dtype=np.int64)
 
 
+def _island_bounds(points, groups, count):
+    low = np.full((count, 3), np.inf)
+    high = np.full_like(low, -np.inf)
+    np.minimum.at(low, groups, points)
+    np.maximum.at(high, groups, points)
+    return low, high
+
+
 def _foliage_ramp(tree, md, leaves):
     """Pin the whole bottom edge of each card. Flat cards use their longest planar axis."""
     groups = tree.leaf_island[leaves]
     points = md.co[leaves]
-    low = np.full((tree.leaf_count, 3), np.inf)
-    high = np.full_like(low, -np.inf)
-    np.minimum.at(low, groups, points)
-    np.maximum.at(high, groups, points)
+    low, high = _island_bounds(points, groups, tree.leaf_count)
     span = high - low
     flat = span[:, 2] <= span.max(axis=1) * 1e-6
     axis = np.where(flat, span[:, :2].argmax(axis=1), 2)[groups]
@@ -805,7 +839,247 @@ def _foliage_ramp(tree, md, leaves):
     return ramp
 
 
-def _hang_leaves(tree, md, leaves, bark):
+def _reeds(tree, md, leaves, roles):
+    """Loose upright stalks, blades and multi-card seed heads. No UV layout required."""
+    co = md.co
+    island = tree.leaf_island
+    groups = island[leaves]
+    order, bounds = _group_order(groups, tree.leaf_count)
+    parts = np.split(leaves[order], bounds[1:-1])
+    low, high = _island_bounds(co[leaves], groups, tree.leaf_count)
+    span = high - low
+    # Stalks originate in the bottom quarter of the clump, independent of the pivot.
+    stem = ((low[:, 2] <= tree.zmin + 0.25 * tree.height) &
+            (span[:, 2] > 1.5 * np.linalg.norm(span[:, :2], axis=1)))
+    faces = island[md.loop_vert[md.poly_start]]
+    stem[faces[roles == LEAF]] = False
+    stem[faces[np.isin(roles, WOOD)]] = True
+    if not stem.any():
+        raise TreeError("No upright stems found. Use Auto for mixed materials or Bark for stems")
+    surface, polys = _surface(md, np.flatnonzero((roles != SKIP) & stem[faces]))
+    phase = tree.phase_group = np.full(tree.leaf_count, -1, np.int64)
+    red = tree.foliage_ramp = np.zeros(md.nv)
+    bend = tree.reed_bend = np.zeros(md.nv)
+    flutter_z = tree.reed_flutter_z = co[:, 2].copy()
+    blades = np.zeros(md.nv, bool)
+    roots = np.zeros(md.nv, bool)
+    # Short stems must not reach full bend near the ground. Exclude plumes
+    # and leaf tips from the reference height for the entire clump.
+    tallest = tree.reed_height = max(0.0, high[stem, 2].max())
+    tree.reed_contacts = []
+    tips = np.zeros_like(low)
+    unique = {}
+    stalks = np.flatnonzero(stem)
+    for i in stalks:
+        vs = parts[i]
+        xyz = co[vs]
+        # Duplicate plants must not separate during playback.
+        key = xyz[np.lexsort(xyz.T)].tobytes()
+        phase[i] = unique.setdefault(key, len(unique))
+        top = high[i, 2]
+        if tallest > 0:
+            bend[vs] = np.maximum(xyz[:, 2], 0) / tallest
+        tips[i] = xyz[xyz[:, 2] >= top - span[i, 2] * 0.01].mean(axis=0)
+
+    tip_tree = _kdtree(tips, stalks)
+    heads = {}
+    for i in np.flatnonzero(~stem):
+        vs = parts[i]
+        xyz = co[vs]
+        center = xyz.mean(axis=0)
+        _, k, _ = tip_tree.find(center)
+        # A plume can consist of dozens of crossed cards. Give it one ramp.
+        if low[i, 2] >= 0 and np.linalg.norm(xyz - tips[k], axis=1).max() <= span[k, 2] / 8:
+            phase[i] = phase[k]
+            heads.setdefault(k, []).append(vs)
+            continue
+
+        # Use the long axis only to locate the attachment. Its projection
+        # can run backwards on a curved blade, so it cannot drive flutter.
+        centered = xyz - center
+        axis = np.linalg.svd(centered, full_matrices=False)[2][0]
+        t = centered @ axis
+        t -= t.min()
+        length = t.max()
+        if length:
+            t /= length
+        end = 0.09
+        ends = (xyz[t <= end], xyz[t >= 1 - end] if length else xyz)
+        hits = [surface.find_nearest(edge.mean(axis=0)) for edge in ends]
+        reverse = hits[1][3] < hits[0][3]
+        point, _, face, _ = hits[reverse]
+        if reverse:
+            t = 1 - t
+        poly = polys[face]
+        phase[i] = phase[island[poly[0]]]
+        weights = poly_3d_calc([Vector(co[v]) for v in poly], point)
+        tree.reed_contacts.append((vs, poly, weights))
+        blades[vs] = True
+        roots[vs] = t <= end
+        flutter_z[vs] = np.maximum(xyz[:, 2], point.z)
+
+    if tree.reed_contacts:
+        # All blades are disconnected, so one multi-source pass measures
+        # travel along the mesh from each blade's own base edge.
+        loops = blades[md.loop_vert] & (roles[md.loop_poly] != SKIP)
+        a = md.loop_vert[loops]
+        b = md.loop_vert[md.loop_next[loops]]
+        edges = _csr(md.nv, a, b, np.linalg.norm(co[a] - co[b], axis=1))
+        distance = _dijkstra(*edges, np.flatnonzero(roots), md.nv)
+        for vs, _, _ in tree.reed_contacts:
+            # A blade dipping below the pivot keeps its stem's G and B,
+            # but its entire flutter ramp stays at zero, even with no fade.
+            if low[island[vs[0]], 2] < 0:
+                continue
+            length = distance[vs].max()
+            if length > 0:
+                red[vs] = distance[vs] / length
+            # At equal distances take the higher side of the blade first.
+            path = vs[np.lexsort((-flutter_z[vs], distance[vs]))]
+            flutter_z[path] = np.maximum.accumulate(flutter_z[path])
+
+    for k, cards in heads.items():
+        vs = np.concatenate(cards)
+        distance = np.linalg.norm(co[vs] - tips[k], axis=1)
+        red[vs] = (distance - distance.min()) / max(np.ptp(distance), 1e-12)
+        bend[vs] = bend[parts[k]].max()
+
+
+def _card_joints(tree, md, face_role, leaves, base, card_gap, uv):
+    """Keep structural contacts at mesh precision. Only a card's base
+    can bridge a gap, so a nearby tip won't join two independent cards."""
+    co = md.co
+    eps = tree.height * np.finfo(np.float32).eps
+    faces = np.flatnonzero(face_role == LEAF)
+    bvh, polys = _surface(md, faces)
+    island = tree.leaf_island
+    contacts = {}
+    nearby = {}
+    for u in leaves.tolist():
+        i = island[u]
+        tolerance = min(card_gap, base[i]) if u == tree.leaf_base[i] else 0.
+        radius = max(eps, tolerance)
+        for _, _, face, _ in bvh.find_nearest_range(co[u], radius):
+            poly = polys[face]
+            j = island[poly[0]]
+            if i == j:
+                continue
+            first = md.poly_start[faces[face]]
+            for corner, a in enumerate(poly):
+                b = poly[(corner + 1) % len(poly)]
+                hit, f = intersect_point_line(co[u], co[a], co[b])
+                if 0 <= f <= 1 and math.dist(hit, co[u]) <= eps:
+                    end = a if f < .5 else b
+                    if math.dist(co[u], co[end]) > eps or np.array_equal(co[u], co[end]):
+                        contacts.setdefault((i, j), {})[u] = (first + corner, f)
+                        break
+                if tolerance:
+                    if f < 0:
+                        hit, f = co[a], 0.
+                    elif f > 1:
+                        hit, f = co[b], 1.
+                    gap = math.dist(hit, co[u])
+                    if gap <= tolerance:
+                        candidate = (gap, first + corner, f)
+                        if (i, j) not in nearby or candidate < nearby[i, j]:
+                            nearby[i, j] = candidate
+    if not contacts and not nearby:
+        return
+
+    # Crossed planes share a spine. A single contact between two such
+    # groups is a branch joint, not another plane of the same twig.
+    crossed = [(i, j) for (i, j), hits in contacts.items() if len(hits) > 1]
+    group = components(tree.leaf_count, *np.asarray(crossed).T) if crossed else np.arange(tree.leaf_count)
+    paired = {group[i] for i, _ in crossed}
+    cards = island[leaves]
+    # Each card's nearest point is already known. Reduce only those points
+    # to find the root for a group of crossed cards.
+    if crossed:
+        nearest = np.full(tree.leaf_count, np.inf)
+        np.minimum.at(nearest, group, base)
+        tied = base == nearest[group]
+        closest = np.full(tree.leaf_count, md.nv, np.int64)
+        np.minimum.at(closest, group[tied], tree.leaf_base[tied])
+        base = nearest[group]
+    loops = np.flatnonzero(face_role[md.loop_poly] == LEAF)
+    stems = tree.leaf_base if uv is None else _card_uv(tree, md, loops, uv)[1]
+    span = np.zeros(tree.leaf_count)
+    np.maximum.at(span, cards, np.linalg.norm(co[leaves] - co[stems[cards]], axis=1))
+
+    def shared_base(i, j, u):
+        if group[i] in paired or group[j] in paired:
+            return False
+        parent = math.dist(co[u], co[stems[j]]) / max(span[j], eps)
+        if parent > CARD_BASE_FRACTION:
+            return False
+        child = math.dist(co[u], co[stems[i]]) / max(span[i], eps)
+        return math.hypot(parent, child) <= math.sqrt(2) * CARD_BASE_FRACTION
+
+    parents = {}
+    for (i, j), hits in contacts.items():
+        child, parent = group[i], group[j]
+        if child == parent or base[child] <= eps:
+            continue
+        u, edge = next(iter(hits.items()))
+        if shared_base(i, j, u):
+            continue
+        # Two contacts at different positions can be overlapping base edges.
+        # A duplicated joint vertex gives the same contact in both directions.
+        reverse = contacts.get((j, i))
+        if reverse and (base[parent] >= base[child] - eps or
+                        not np.array_equal(co[u], co[next(iter(reverse))])):
+            continue
+        candidate = (base[parent], parent, u, edge)
+        if child not in parents or candidate < parents[child]:
+            parents[child] = candidate
+    # A gap must be smaller than the distance to wood. Prefer direct
+    # contacts, then the closest parent edge toward the trunk.
+    for (i, j), (gap, loop, f) in sorted(nearby.items(), key=lambda item: item[1]):
+        child, parent = group[i], group[j]
+        if (child in parents or base[parent] >= base[child] or gap >= base[child]
+                or shared_base(i, j, tree.leaf_base[i])):
+            continue
+        # A nearby descendant must never turn an exact chain into a cycle.
+        seen = {child}
+        ancestor = parent
+        while ancestor in parents and ancestor not in seen:
+            seen.add(ancestor)
+            ancestor = parents[ancestor][1]
+        if ancestor not in seen:
+            parents[child] = (base[parent], parent, tree.leaf_base[i], (loop, f))
+    children = {}
+    for child, (_, parent, u, edge) in parents.items():
+        children.setdefault(parent, []).append((child, u, edge))
+    # Start at wood. Cyclic or ambiguous groups without a root keep their
+    # ordinary UV-based gradients.
+    # A shared edge alone can just be a UV seam or a duplicated backside.
+    # Only re-anchor a standalone pair if a vertex lies inside another edge.
+    spines = {group[i] for i, j in crossed
+              if any(0 < f < 1 for _, f in contacts[i, j].values())}
+    pending = sorted((children.keys() | spines) - parents.keys())
+    if not pending:
+        return
+    owners = group[island[md.loop_vert[loops]]]
+    order, bounds = _group_order(owners, tree.leaf_count)
+    ordered = loops[order]
+    joints = []
+    while pending:
+        parent = pending.pop()
+        if parent in paired and parent not in parents:
+            corners = ordered[bounds[parent]:bounds[parent + 1]]
+            verts = md.loop_vert[corners]
+            root = closest[parent]
+            tree.leaf_host[island[verts]] = tree.leaf_near[root]
+            joints.append((corners, root, None))
+        for child, u, (a, f) in children.get(parent, ()):
+            corners = ordered[bounds[child]:bounds[child + 1]]
+            tree.leaf_host[island[md.loop_vert[corners]]] = tree.leaf_host[island[md.loop_vert[a]]]
+            joints.append((corners, u, (a, md.loop_next[a], f)))
+            pending.append(child)
+    tree.leaf_joints = joints
+
+
+def _hang_leaves(tree, md, face_role, leaves, bark, card_gap, uv):
     tree.leaf_near = np.full(md.nv, -1, np.int64)
     if not len(leaves):
         tree.leaf_base = np.zeros(0, np.int64)
@@ -824,6 +1098,8 @@ def _hang_leaves(tree, md, leaves, bark):
     tree.leaf_base = leaves[picks]
     tree.leaf_host = near_v[picks]
     tree.leaf_near[leaves] = near_v
+    if tree.leaf_count > 1:
+        _card_joints(tree, md, face_role, leaves, near_d[picks], card_gap, uv)
 
 
 # --- colours -----------------------------------------------------------------
@@ -838,6 +1114,7 @@ class PaintParams:
     rigid_leafless = True  # branches carrying no leaves keep the B of their attachment
     group_seed = 0
     flutter_power = 3.0    # steepness of R from leaf stem to tip
+    ground_height = 0.30  # share of tallest reed above the pivot used to fade in flutter
     # fixed, not shown to the user
     bend_min_length = 0.15  # share of height: a gradient is never squeezed into less
     leaf_ramp = 0.5        # 0: a leaf takes its host's B; 1: B keeps growing along the leaf
@@ -846,29 +1123,6 @@ class PaintParams:
     trunk_g = 1.0
     flutter_by_uv = True   # one stem per leaf card type, same R for corners at one UV point
     bark_flutter = 0.0
-
-
-def _leafy(tree):
-    """Per chain: whether leaves hang on it or on anything growing on it."""
-    sub = np.zeros(len(tree.tip_d), bool)
-    if len(tree.leaf_host):
-        sub[tree.chain[tree.leaf_host]] = True
-    for c in np.argsort(-tree.level, kind="stable"):
-        par = tree.parent[c]
-        if par >= 0 and sub[c]:
-            sub[par] = True
-    return sub
-
-
-def _subtree_tip(tree, use=None):
-    """Per chain: the farthest tip of the chain and everything growing on it
-    (only chains where use is True count, the chain's own tip otherwise)."""
-    sub = tree.tip_d.copy() if use is None else np.where(use, tree.tip_d, -np.inf)
-    for c in np.argsort(-tree.level, kind="stable"):
-        par = tree.parent[c]
-        if par >= 0 and sub[c] > sub[par]:
-            sub[par] = sub[c]
-    return np.where(np.isfinite(sub), sub, tree.tip_d)
 
 
 class _Bend:
@@ -880,24 +1134,31 @@ class _Bend:
         root = tree.root
         n = len(tree.tip_d)
         min_len = max(p.bend_min_length * tree.height, 1e-6)
+        # Propagate flexibility and the farthest moving tip in one pass.
+        moving = np.full(n, not p.rigid_leafless, bool)
+        moving[tree.chain[tree.leaf_host]] = True
+        tips = tree.tip_d.copy()
+        for c in np.argsort(-tree.level, kind="stable"):
+            par = tree.parent[c]
+            if par >= 0 and moving[c]:
+                moving[par] = True
+                tips[par] = max(tips[par], tips[c])
+
         # A leafless branch (and all it carries) is held at the B of the
         # point where the first leafless branch on its way attaches.
         self.held_at = np.full(n, -1, np.int64)
-        leafy = None
         if p.rigid_leafless:
-            leafy = _leafy(tree)
             for c in np.lexsort((tree.level, tree.base_d)):
                 par = tree.grow_on[c]
                 if par < 0:
                     continue
                 if self.held_at[par] >= 0:
                     self.held_at[c] = self.held_at[par]
-                elif not leafy[c]:
+                elif not moving[c]:
                     self.held_at[c] = c
         limb = tree.limb
-        sub = _subtree_tip(tree, leafy if (self.held_at >= 0).any() else None)
         self.base = tree.base_d[limb]
-        self.span = np.maximum(sub[limb] - tree.base_d[limb], min_len)
+        self.span = np.maximum(tips[limb] - self.base, min_len)
         self.start = np.zeros(n)
         # crown stems made limbs start from the limb they grow on
         for c in np.argsort(tree.base_d, kind="stable"):
@@ -927,17 +1188,20 @@ def card_keys(md, uv, loops=slice(None)):
     return ids.ravel(), len(unique)
 
 
-def _stems_by_uv(tree, md, loops, keys, key_count):
-    """One stem point per leaf card type: the UV point most copies of the card
-    have nearest to the bark. Copies that have it use it as their stem."""
+def _card_uv(tree, md, loops, uv):
+    """Cache corner keys and the stem UV most copies of each card have nearest to bark."""
+    if tree.card_uv is not None:
+        cached, keys, stems = tree.card_uv
+        if uv is cached or np.array_equal(uv, cached):
+            return keys, stems
+    keys, key_count = card_keys(md, uv, loops)
     lv = md.loop_vert
     stems = tree.leaf_base
     vkey = np.zeros(md.nv, np.int64)
     vkey[lv[loops]] = keys
     # card types: faces linked through the UV points they share
     lab = components(md.npoly + key_count, md.loop_poly[loops], md.npoly + keys)
-    n_isl = len(stems)
-    card = np.full(n_isl, -1, np.int64)
+    card = np.full(len(stems), -1, np.int64)
     card[tree.leaf_island[lv[loops]]] = lab[md.loop_poly[loops]]
     # votes: (card, uv key of its current stem)
     pairs, counts = np.unique(np.stack([card, vkey[stems]], axis=1), axis=0, return_counts=True)
@@ -945,11 +1209,20 @@ def _stems_by_uv(tree, md, loops, keys, key_count):
     win_card, win_key = pairs[winners].T
     leaves = np.flatnonzero(tree.leaf_island >= 0)
     isl = tree.leaf_island[leaves]
-    pos = np.searchsorted(win_card, card[isl])
-    hit = vkey[leaves] == win_key[np.clip(pos, 0, len(win_key) - 1)]
+    chosen = win_key[np.searchsorted(win_card, card)]
+    hit = vkey[leaves] == chosen[isl]
     out = stems.copy()
     out[isl[hit]] = leaves[hit]
-    return out
+    tree.card_uv = (uv, keys, out)
+    return keys, out
+
+
+def ground_ramp(z, fade_height):
+    """Smooth rise from zero at ground level. A zero width keeps a hard cutoff."""
+    if fade_height <= 0:
+        return z > 0
+    t = np.clip(z / max(fade_height, 1e-6), 0.0, 1.0)
+    return t * t * (3.0 - 2.0 * t)
 
 
 def compute_colors(tree, md, face_role, p, uv=None):
@@ -962,7 +1235,15 @@ def compute_colors(tree, md, face_role, p, uv=None):
         rgb = np.zeros((md.nl, 3))
         rgb[leaf, 0] = t ** p.flutter_power
         rgb[leaf, 1] = _phase_value(tree.phase_group, p)[tree.leaf_island[verts]]
-        rgb[leaf, 2] = t ** p.bend_power
+        if tree.reed_bend is None:
+            rgb[leaf, 2] = t ** p.bend_power
+        else:
+            rgb[leaf, 0] *= ground_ramp(tree.reed_flutter_z[verts], tree.reed_height * p.ground_height)
+            # Interpolate the painted B, not the height before applying Bend Curve.
+            bend = tree.reed_bend ** p.bend_power
+            for blade, poly, weights in tree.reed_contacts:
+                bend[blade] = np.dot(bend[poly], weights)
+            rgb[leaf, 2] = bend[verts]
         return rgb, leaf
     co = md.co
     nv = md.nv
@@ -1000,8 +1281,7 @@ def compute_colors(tree, md, face_role, p, uv=None):
         stems = tree.leaf_base
         by_uv = p.flutter_by_uv and uv is not None
         if by_uv:
-            keys, count = card_keys(md, uv, loops)
-            stems = _stems_by_uv(tree, md, loops, keys, count)
+            keys, stems = _card_uv(tree, md, loops, uv)
         isl = tree.leaf_island[leaves]
         stem = stems[isl]
         host = tree.leaf_near[stem]
@@ -1019,8 +1299,32 @@ def compute_colors(tree, md, face_role, p, uv=None):
         if by_uv:
             mean = np.bincount(keys, weights=rgb[loops, 0]) / np.bincount(keys)
             rgb[loops, 0] = mean[keys]
-        # the stem never flutters: it must stay on the branch
         rgb[loops[np.isin(lv[loops], stems)], 0] = 0.0
+        # Each copy inherits its own joint after UV averaging. Sample the
+        # actual parent corners so UV seams and nested twigs stay continuous.
+        if tree.leaf_joints:
+            along = np.zeros(nv)
+            along[leaves] = dh + p.leaf_ramp * dist
+            chain = tree.chain.copy()
+            chain[leaves] = hc
+            for corners, root, edge in tree.leaf_joints:
+                verts = lv[corners]
+                span = np.linalg.norm(co[verts] - co[root], axis=1)
+                if edge is None:
+                    host = tree.leaf_near[root]
+                    chain[verts] = tree.chain[host]
+                    red, green, blue = 0., gval[tree.chain[host]], vB[host]
+                    start = tree.d[host]
+                else:
+                    a, b, f = edge
+                    chain[verts] = chain[lv[a]]
+                    red, green, blue = (1 - f) * rgb[a] + f * rgb[b]
+                    start = (1 - f) * along[lv[a]] + f * along[lv[b]]
+                rgb[corners, 0] = red + (1 - red) * (span / max(span.max(), 1e-9)) ** p.flutter_power
+                rgb[corners, 1] = green
+                along[verts] = start + p.leaf_ramp * span
+                c = chain[verts]
+                rgb[corners, 2] = np.minimum(1., blue + bend(c, along[verts]) - bend(c, start))
 
     return np.clip(rgb, 0.0, 1.0), loop_role != SKIP
 

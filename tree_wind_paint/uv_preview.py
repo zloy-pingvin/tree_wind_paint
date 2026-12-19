@@ -165,7 +165,7 @@ def _current(context, ob, s):
     me = ob.data
     # Object/paint mode scope follows the material role, including Auto by name.
     # A change on the Material datablock need not tag the Mesh for an update.
-    role_key = tuple(map(tuple, slot_roles(ob))) if ob.mode != 'EDIT' else None
+    role_key = slot_roles(ob, for_uv=True) if ob.mode != 'EDIT' else None
     key = (ob.as_pointer(), me.as_pointer(), ob.mode, context.scene.tool_settings.use_uv_select_sync,
            isolated(me) or s.gradient_channel, role_key)
     if STATE["dirty"] or STATE["key"] != key:

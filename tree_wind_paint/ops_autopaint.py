@@ -7,7 +7,7 @@ import bpy
 import numpy as np
 
 from . import analysis, bake_ao, crown_ao
-from .colors import (BRANCHES_ATTR, object_mode, isolated, preview, read_corners, remember_wind_attribute,
+from .colors import (BRANCHES_ATTR, object_mode, isolated, preview, read_corners,
                      set_active, show_colors, wind_attribute, write_channels)
 from .translations import iface_
 
@@ -17,29 +17,48 @@ from .translations import iface_
 _cache = {}
 
 
-def slot_roles(ob):
+def slot_roles(ob, *, for_uv=False):
     roles, names = [], []
+    # A reed atlas can contain both stems and blades. Its name and face
+    # counts cannot decide which UVs are paintable. Keep explicit overrides.
+    mixed = for_uv and ob.tree_wind_structure == 'REEDS'
     for slot in ob.material_slots:
         mat = slot.material
-        roles.append(mat.tree_wind_role if mat else 'AUTO')
+        role = mat.tree_wind_role if mat else 'AUTO'
+        roles.append('LEAF' if mixed and role == 'AUTO' else role)
         names.append(mat.name if mat else "")
-    return roles, names
+    if mixed and not roles:
+        return ('LEAF',), ("",)
+    return tuple(roles), tuple(names)
 
 
 def tree_for(ob, md, settings):
     roles, names = slot_roles(ob)
-    resolved = analysis.resolve_roles(md, roles, names)
-    face_role = analysis.face_roles(md, resolved)
-    key = (ob.data.as_pointer(), md.checksum(), tuple(resolved),
-           settings.fork_ratio, settings.min_branch, settings.fork_angle,
-           settings.phase_gap if not np.isin(face_role, analysis.WOOD).any() else None)
-    tree = _cache.get(ob.name)
-    if tree is None or tree[0] != key:
-        tree = (key, analysis.analyze(md, face_role, settings.fork_ratio, settings.min_branch,
-                                      settings.fork_angle, phase_gap=settings.phase_gap))
+    reeds = ob.tree_wind_structure == 'REEDS'
+    uv = reed_roles = None
+    params = {}
+    if reeds:
+        # A single material can cover every part. Only explicit roles override shape.
+        resolved = [analysis.ROLE_IDS.get(r, -1) for r in roles] or [-1]
+        reed_roles = analysis.face_roles(md, resolved)
+        face_role = np.where(reed_roles == analysis.SKIP, analysis.SKIP, analysis.LEAF)
+    else:
+        resolved = analysis.resolve_roles(md, roles, names)
+        face_role = analysis.face_roles(md, resolved)
+        if np.isin(face_role, analysis.WOOD).any():
+            params.update(fork_ratio=settings.fork_ratio, min_branch=settings.min_branch,
+                          fork_angle=settings.fork_angle)
+            if analysis.LEAF in face_role:
+                uv = analysis.read_uv(ob.data)
+                params["card_gap"] = settings.card_gap
+        else:
+            params["phase_gap"] = settings.phase_gap
+    key = (ob.data.as_pointer(), md.checksum(uv), reeds, tuple(resolved), tuple(params.items()))
+    if key not in _cache:
+        tree = analysis.analyze(md, face_role, uv=uv, reed_roles=reed_roles, **params)
         _cache.clear()
-        _cache[ob.name] = tree
-    return tree[1], face_role, resolved
+        _cache[key] = tree
+    return _cache[key], face_role, uv
 
 
 def _alpha_values(context, ob, md, tree, face_role, settings, attr_name):
@@ -49,7 +68,10 @@ def _alpha_values(context, ob, md, tree, face_role, settings, attr_name):
     if tree.root is not None or mode == 'BAKE':
         ao = bake_ao.ambient_occlusion(context, ob, md, tree.height, settings.ao_distance,
                                        tree, face_role, leaves=mode == 'BAKE')
-        alpha = ao * bake_ao.ground_gradient(md, settings.ground_height, tree.zmin, tree.height)
+        if tree.reed_height is None:
+            alpha = ao * bake_ao.ground_gradient(md, settings.ground_height, tree.zmin, tree.height)
+        else:
+            alpha = ao.copy()
     else:
         # On foliage alone, all non-baked modes can paint alpha without Cycles.
         alpha = np.ones(md.nl)
@@ -63,6 +85,10 @@ def _alpha_values(context, ob, md, tree, face_role, settings, attr_name):
     if mode != 'NONE' and settings.leaf_ao_black:
         black = settings.leaf_ao_black
         alpha[leaf] = black + (1.0 - black) * alpha[leaf]
+    # Reed AO is generated on all parts, including the buried stems. Fade
+    # the final alpha once, after the crown mode and leaf black point.
+    if tree.reed_height is not None and settings.ground_height > 0:
+        alpha *= bake_ao.ground_gradient(md, settings.ground_height, 0.0, tree.reed_height)
     return alpha
 
 
@@ -75,13 +101,16 @@ class TREEWIND_OT_reset_settings(bpy.types.Operator):
 
     def execute(self, context):
         settings = context.scene.tree_wind
-        for name in ("flutter_power", "group_seed", "phase_gap", "bend_power", "rigid_leafless",
-                     "ao_distance", "ground_height", "leaf_ao", "leaf_ao_black",
+        for name in ("flutter_power", "ground_height", "leaf_ao_black"):
+            settings.pop(name, None)
+        for name in ("card_gap", "group_seed", "phase_gap", "bend_power", "rigid_leafless",
+                     "ao_distance", "leaf_ao",
                      "fork_ratio", "fork_angle", "min_branch"):
             setattr(settings, name, settings.bl_rna.properties[name].default)
         ob = context.active_object
         if ob and ob.type == 'MESH' and ob.is_editable:
             ob.property_unset("tree_wind_crown_offset")
+            ob.property_unset("tree_wind_structure")
         return {'FINISHED'}
 
 
@@ -114,7 +143,7 @@ class TREEWIND_OT_auto_paint(bpy.types.Operator):
             me = ob.data
             md = analysis.MeshData(me)
             try:
-                tree, face_role, _roles = tree_for(ob, md, settings)
+                tree, face_role, uv = tree_for(ob, md, settings)
             except analysis.TreeError as ex:
                 self.report({'ERROR'}, iface_(str(ex)))
                 return {'CANCELLED'}
@@ -122,7 +151,7 @@ class TREEWIND_OT_auto_paint(bpy.types.Operator):
             name = attr.name if attr is not None else None
             if channels:
                 rgb, mask = analysis.compute_colors(
-                    tree, md, face_role, settings.paint_params(), analysis.read_uv(me))
+                    tree, md, face_role, settings.paint_params(), uv)
                 write_channels(me, attr, rgb, channels, mask)
             else:
                 mask = face_role[md.loop_poly] != analysis.SKIP
@@ -143,10 +172,14 @@ class TREEWIND_OT_auto_paint(bpy.types.Operator):
             set_active(me, name)
         show_colors(context)
         preview(context)
-        info = analysis.summary(tree)
-        self.report({'INFO'}, iface_("Painted {:s}: {:d} branches ({:d} limbs), {:d} leaves, {:.2f} s").format(
-            "".join(channels), info["chains"], info["limbs"], info["leaves"],
-            time.perf_counter() - t0))
+        if tree.reed_bend is not None:
+            self.report({'INFO'}, iface_("Painted {:s} on {:d} stems").format(
+                "".join(channels), len(np.unique(tree.phase_group))))
+        else:
+            info = analysis.summary(tree)
+            self.report({'INFO'}, iface_("Painted {:s}: {:d} branches ({:d} limbs), {:d} leaves, {:.2f} s").format(
+                "".join(channels), info["chains"], info["limbs"], info["leaves"],
+                time.perf_counter() - t0))
         if ao_error is not None:
             self.report({'WARNING'}, iface_("AO bake failed: {:s}").format(ao_error))
         return {'FINISHED'}
@@ -175,7 +208,7 @@ class TREEWIND_OT_show_structure(bpy.types.Operator):
             me = ob.data
             md = analysis.MeshData(me)
             try:
-                tree, face_role, _roles = tree_for(ob, md, settings)
+                tree, face_role, _ = tree_for(ob, md, settings)
             except analysis.TreeError as ex:
                 self.report({'ERROR'}, iface_(str(ex)))
                 return {'CANCELLED'}
@@ -195,7 +228,7 @@ class TREEWIND_OT_show_structure(bpy.types.Operator):
             ok = lc >= 0
             rgba[ok, :3] = pal[lc[ok]]
             rgba[~ok, :3] = 0.0
-            remember_wind_attribute(me)  # before the helper turns active
+            wind_attribute(me, remember=True)  # before the helper turns active
             attrs = me.color_attributes
             attr = attrs.get(BRANCHES_ATTR) or attrs.new(BRANCHES_ATTR, 'BYTE_COLOR', 'CORNER')
             attr.data.foreach_set("color_srgb", rgba.ravel())

@@ -370,6 +370,27 @@ def suspended(ob):
 
 
 VALUES_KEY = "twp_wind_preview_2"   # changed sliders, kept on the object (v2: only the ones off the defaults)
+BRANCHES = "Tree Branches Offset"
+AUTO_BRANCHES = "twp_auto_branches_offset"
+
+
+def _branches_edited(ob, value):
+    # Compare against the last applied default, even if the structure has since
+    # changed. A saved override can equal the other structure's default.
+    return (BRANCHES in ob.get(VALUES_KEY, {}) or
+            value != ob.get(AUTO_BRANCHES, tree_animation.DEFAULTS[BRANCHES]))
+
+
+def _auto_branches(ob, mod, *, reset=False):
+    current = get_input(mod, BRANCHES)
+    if not reset and _branches_edited(ob, current):
+        return
+    base = tree_animation.DEFAULTS[BRANCHES]
+    target = 3.0 if ob.tree_wind_structure == 'REEDS' else base
+    if current != target:
+        set_input(ob, mod, BRANCHES, target)
+    if target != ob.get(AUTO_BRANCHES, base):
+        ob[AUTO_BRANCHES] = target
 
 
 def _defaults(scene):
@@ -391,6 +412,9 @@ def _start(ob, attr_name):
         tree_animation.prepare_noise(group)
     mod = ob.modifiers.new(MODIFIER, 'NODES')
     mod.node_group = group
+    # A modifier deleted in Blender's stack bypasses _finish_preview.
+    # Its last automatic offset does not describe this new modifier.
+    ob.pop(AUTO_BRANCHES, None)
     ob[MODIFIER_UID] = mod.persistent_uid
     ob[TEMPORARY_UID] = mod.persistent_uid
     mod.show_render = False
@@ -426,14 +450,15 @@ def _finish_preview(ob, mod, *, remove=False):
             if name == "Wind":
                 if any(abs(v - d) > 1e-6 for v, d in zip(value, default)):
                     values[name] = list(value)
+            elif name == BRANCHES:
+                if _branches_edited(ob, value):
+                    values[name] = value
             elif abs(float(value) - default) > 1e-6:
                 values[name] = value
         ob[VALUES_KEY] = values
     ob.modifiers.remove(mod)
-    if MODIFIER_UID in ob:
-        del ob[MODIFIER_UID]
-    if TEMPORARY_UID in ob:
-        del ob[TEMPORARY_UID]
+    for key in (AUTO_BRANCHES, MODIFIER_UID, TEMPORARY_UID):
+        ob.pop(key, None)
 
 
 def pinned(ob, mod):
@@ -520,6 +545,8 @@ def sync(playing, scene=None):
                 if scene.objects.get(ob.name) != ob:
                     owner = next(iter(ob.users_scene), scene)
                 _upgrade_group(ob, mod, owner)
+            if usable(mod):
+                _auto_branches(ob, mod)
         if mod.show_viewport != on:
             mod.show_viewport = on
 
@@ -766,6 +793,7 @@ def _ensure_preview(context, operator):
         if attr is not None and get_input(mod, "Attribute") != attr.name:
             set_input(ob, mod, "Attribute", attr.name)
         mod.show_render = pinned(ob, mod)
+    _auto_branches(ob, mod)
     if tree_mode(ob, mod) and not _auto_height(context, ob, mod):
         operator.report({'WARNING'}, iface_("Tree height is outside the Object Height range"))
     return mod
@@ -884,14 +912,17 @@ class TREEWIND_OT_reset_wind_preview(bpy.types.Operator):
         ob = context.active_object
         mod = modifier(ob)
         tree = tree_mode(ob, mod)
-        if tree and "twp_auto_height" in ob:
-            del ob["twp_auto_height"]
+        if tree:
+            ob.pop("twp_auto_height", None)
         stored = ob.get(VALUES_KEY)
         for name, default in _defaults(context.scene).items():
             if name == tree_animation.MODE or (name in tree_animation.DEFAULTS) != tree:
                 continue
             if mod is not None:
-                set_input(ob, mod, name, default)
+                if name == BRANCHES:
+                    _auto_branches(ob, mod, reset=True)
+                else:
+                    set_input(ob, mod, name, default)
             if stored is not None and name in stored:
                 del stored[name]
         if stored is not None and not stored:

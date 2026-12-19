@@ -165,7 +165,7 @@ def scope_corners(context, ob, me, md, uv, scope, point, mode=None):
     visible = ~analysis.mesh_array(me.polygons, "hide", bool)
     fr = None
     if mode != 'EDIT' or scope == 'CARD':   # not for all the faces Edit Mode shows: a pass saved
-        roles, names = slot_roles(ob)
+        roles, names = slot_roles(ob, for_uv=True)
         fr = analysis.face_roles(md, analysis.resolve_roles(md, roles, names))
     if mode == 'EDIT' and not context.scene.tool_settings.use_uv_select_sync:
         shown = md.poly_select & visible

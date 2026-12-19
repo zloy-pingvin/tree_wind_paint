@@ -7,8 +7,8 @@ import bpy
 from bpy.app.handlers import persistent
 from bpy.props import BoolProperty, EnumProperty, FloatProperty, FloatVectorProperty, IntProperty, PointerProperty
 
-from .analysis import DEFAULT_PHASE_GAP
-from .colors import ICON, preview
+from .analysis import DEFAULT_CARD_GAP, DEFAULT_PHASE_GAP
+from .colors import ICON, preview, srgb_to_linear
 
 
 # Set while an operator changes several channel toggles at once: the view
@@ -71,35 +71,21 @@ def _get_leaf_ao(settings):
     return 3  # Crown Depth
 
 
-def _brush_colors(scene):
-    """Where vertex paint keeps the brush colours: unified settings or the brush."""
-    ts = scene.tool_settings
+def _vertex_brush(settings, *, color=False):
+    """Blend lives on the brush. Colors can also live in unified settings."""
+    ts = settings.id_data.tool_settings
     vp = ts.vertex_paint if ts else None
     if vp is None:
         return None
-    # per paint mode since 4.3 or so, one for the whole scene before
-    ups = getattr(vp, "unified_paint_settings", None) or ts.unified_paint_settings
-    if ups.use_unified_color or vp.brush is None:
-        return ups
+    if color:
+        ups = getattr(vp, "unified_paint_settings", None) or ts.unified_paint_settings
+        if ups.use_unified_color or vp.brush is None:
+            return ups
     return vp.brush
-
-
-def _to_linear(c):
-    return c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4
-
-
-def _to_srgb(c):
-    return c * 12.92 if c <= 0.0031308 else 1.055 * c ** (1.0 / 2.4) - 0.055
 
 
 _BLEND_TO_BRUSH = {0: 'MIX', 1: 'ADD', 2: 'MUL'}
 _BRUSH_TO_BLEND = {v: k for k, v in _BLEND_TO_BRUSH.items()}
-
-
-def _vertex_brush(settings):
-    ts = settings.id_data.tool_settings
-    vp = ts.vertex_paint if ts else None
-    return vp.brush if vp is not None else None
 
 
 def _get_blend(settings):
@@ -118,8 +104,7 @@ def _set_blend(settings, value):
         settings["pending_blend"] = value
         return
     brush.blend = _BLEND_TO_BRUSH[value]
-    if "pending_blend" in settings:
-        del settings["pending_blend"]
+    settings.pop("pending_blend", None)
 
 
 def brush_grey(attr, settings=None):
@@ -129,23 +114,24 @@ def brush_grey(attr, settings=None):
     key = "pending_" + attr
     if key in settings:
         return settings[key]
-    target = _brush_colors(settings.id_data)
+    target = _vertex_brush(settings, color=True)
     if target is None:
         return 0.0
-    rgb = getattr(target, attr)
-    return min(max(sum(_to_srgb(max(c, 0.0)) for c in rgb) / 3.0, 0.0), 1.0)
+    # Match the exact sRGB curve used by color_srgb, including at mid-grey.
+    total = 0.0
+    for c in getattr(target, attr):
+        total += 12.92 * max(c, 0.0) if c <= 0.0031308 else 1.055 * c ** (1 / 2.4) - 0.055
+    return min(total / 3.0, 1.0)
 
 
 def set_brush_grey(settings, attr, value):
-    target = _brush_colors(settings.id_data)
+    target = _vertex_brush(settings, color=True)
     key = "pending_" + attr
     if target is None:
         settings[key] = value
         return
-    lin = _to_linear(value)
-    setattr(target, attr, (lin, lin, lin))
-    if key in settings:
-        del settings[key]
+    setattr(target, attr, (float(srgb_to_linear(value)),) * 3)
+    settings.pop(key, None)
 
 
 @persistent
@@ -182,6 +168,20 @@ GRADIENT_SCOPE_ITEMS = (
 )
 
 
+def _structure_float(key, *, default, reeds, **kwargs):
+    """Use the active object's default until the user sets a scene-wide value."""
+    def get(self):
+        if key in self:
+            return self[key]
+        ob = getattr(bpy.context, "active_object", None)
+        return reeds if getattr(ob, "tree_wind_structure", None) == 'REEDS' else default
+
+    def set_value(self, value):
+        self[key] = value
+
+    return FloatProperty(default=default, get=get, set=set_value, **kwargs)
+
+
 class TreeWindSettings(bpy.types.PropertyGroup):
     # The channel toggles also pick what the viewport shows (colors.preview).
     paint_r: BoolProperty(name="R", default=True, update=_show_picked,
@@ -197,10 +197,10 @@ class TreeWindSettings(bpy.types.PropertyGroup):
     ao_distance: FloatProperty(
         name="AO Range", default=0.26, min=0.001, max=1.0, subtype='FACTOR',
         description="How far occluders count, as a share of tree height")
-    ground_height: FloatProperty(
-        name="Ground Gradient", default=0.10, min=0.0, max=1.0, subtype='FACTOR',
-        description="Up to this share of tree height the alpha darkens toward the ground "
-                    "(0: no ground gradient)")
+    ground_height: _structure_float(
+        "ground_height", name="Ground Gradient", default=0.10, reeds=0.30, min=0.0, max=1.0, subtype='FACTOR',
+        description="Ground fade as a fraction of plant height. In Reeds, a leaf that dips below the object "
+                    "origin has no flutter, even at zero fade. AO follows actual height and halves at the origin")
     # old on/off switch, kept so files that turned it off keep their choice
     ao_on_leaves: BoolProperty(
         name="AO on Leaves", default=True, options={'HIDDEN'},
@@ -210,9 +210,9 @@ class TreeWindSettings(bpy.types.PropertyGroup):
         get=_get_leaf_ao,
         set=lambda self, value: self.__setitem__("leaf_ao_store", value), update=_redraw_pivot,
         description="What the leaves get in the alpha channel")
-    leaf_ao_black: FloatProperty(
-        name="Leaf AO Black Point", default=0.10, min=0.0, max=1.0, subtype='FACTOR',
-        description="Minimum leaf alpha after Auto Paint: lifts black to this value and keeps white at 1")
+    leaf_ao_black: _structure_float(
+        "leaf_ao_black", name="Leaf AO Black Point", default=0.10, reeds=0.50, min=0.0, max=1.0, subtype='FACTOR',
+        description="Lift black to this value and keep white at 1. In Reeds, Ground Gradient applies afterwards")
 
     # Grey values of the vertex paint brush colours, in the stored (sRGB)
     # scale: what lands in the channel. Not stored here, they read and
@@ -247,9 +247,15 @@ class TreeWindSettings(bpy.types.PropertyGroup):
                     "On trees, leaves inherit G from their branch.\n"
                     "On foliage-only meshes, vertices within this distance share G (local Blender units). "
                     "Zero links only coincident vertices")
-    flutter_power: FloatProperty(
-        name="Flutter Curve", default=3.0, min=0.2, max=16.0,
+    flutter_power: _structure_float(
+        "flutter_power", name="Flutter Curve", default=3.0, reeds=2.0, min=0.2, max=16.0,
         description="Steepness of the red gradient from the leaf stem to its tip")
+    card_gap: FloatProperty(
+        name="Card Link Distance", default=DEFAULT_CARD_GAP, min=0.0, soft_max=0.01,
+        precision=4, step=0.01,
+        description="Maximum gap from a card base to another card's edge in local mesh units. "
+                    "Zero keeps direct contacts only. Linked cards inherit RGB at the joint.\n"
+                    "Requires foliage and wood. Run Auto Paint to update")
     fork_ratio: FloatProperty(
         name="Fork Ratio", default=0.5, min=0.0, max=1.0, subtype='FACTOR',
         description="The trunk ends at the first branch at least this long compared to "
@@ -311,7 +317,7 @@ class TreeWindSettings(bpy.types.PropertyGroup):
     def paint_params(self):
         from .analysis import PaintParams
         p = PaintParams()
-        for name in ("bend_power", "rigid_leafless", "group_seed", "flutter_power"):
+        for name in ("bend_power", "rigid_leafless", "group_seed", "flutter_power", "ground_height"):
             setattr(p, name, getattr(self, name))
         return p
 
@@ -328,6 +334,11 @@ CLASSES = (TreeWindSettings,)
 
 def register():
     bpy.types.Scene.tree_wind = PointerProperty(type=TreeWindSettings)
+    bpy.types.Object.tree_wind_structure = EnumProperty(
+        name="Structure", default='TREE',
+        items=(('TREE', "Tree", "Trees, shrubs and grass cards", 0),
+               ('REEDS', "Reeds", "Separate upright stems with leaves and seed heads. "
+                "Bend increases along local Z from the object origin to the tallest stem tip", 1)))
     bpy.types.Object.tree_wind_crown_offset = FloatVectorProperty(
         name="Crown Pivot Offset", size=3, subtype='TRANSLATION', unit='LENGTH',
         default=(0, 0, 0), precision=3, update=_redraw_pivot,
@@ -342,5 +353,6 @@ def register():
 def unregister():
     bpy.app.handlers.depsgraph_update_post.remove(_sync_brush)
     del bpy.types.Material.tree_wind_role
+    del bpy.types.Object.tree_wind_structure
     del bpy.types.Object.tree_wind_crown_offset
     del bpy.types.Scene.tree_wind

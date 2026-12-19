@@ -39,13 +39,29 @@ Tree Wind Paint detects the trunk, branches and leaf cards in a mesh. It writes 
 
 In **Object Mode**, a single channel appears in greyscale.
 
-**Reset Settings** restores the scene’s Auto Paint and Tree Structure defaults and resets the active mesh’s crown pivot. Run **Auto Paint** to repaint.
+**Reset Settings** resets Auto Paint for the scene, switches the active object back to **Tree** and resets its crown pivot. Run **Auto Paint** to repaint.
+
+### Reeds
+
+Choose **Tree Structure → Reeds** and run **Auto Paint**. Each stem, leaf and seed head card needs its own mesh island. Use **Auto** for a shared material or **Bark** for a separate stem material.
+
+Each stem, its leaves and its seed head share one wind phase (G). Check the groups with **Show Stems**. Bend (B) increases from the object origin to the tip of the tallest stem. Leaves and seed heads inherit B where they attach.
+
+**Ground Gradient** controls how quickly flutter (R) increases and ground shading fades above the origin. It halves AO at and below the origin. Set it to **0** to disable the fade.
+
+Flutter increases from base to tip, even on drooping leaves. If any part dips below the origin (local Z < 0), the entire leaf stops fluttering regardless of **Ground Gradient**.
+
+### Linked leaf cards
+
+On trees, a child card inherits RGB at the joint. **Flutter Curve** controls how R rises from that value to 1 at the tip.
+
+If the base of one card falls short of another card’s edge, increase **Card Link Distance** and rerun **Auto Paint**.
 
 ### Grass and standalone leaf cards
 
 Assign **Leaves** to the cards. With no **Bark** or **Bare Branches** faces, **R** and **B** increase from base to tip along local Z. Flat cards use their longest horizontal axis.
 
-**Phase Link Distance** appears below **Phase Seed** on foliage-only meshes. By default, cards share a **G** phase when a vertex on one lies within **0.005** local units of a vertex on the other. Links can form chains. Set the distance to **0** for exact matches. **Show Branches** displays the groups.
+On foliage-only meshes, **Phase Link Distance** groups cards with nearby vertices so they share a wind phase (G). Set it to **0** for exact matches. Use **Show Branches** to check the groups.
 
 ## Gradients with bounds
 
@@ -103,8 +119,8 @@ Switch models during playback without repainting. Each tree keeps separate setti
 
 | Model | Height settings |
 | :--- | :--- |
-| **New UNIGINE Animation** (default) | **Play Wind** measures **Object Height**. A manual value stays in effect until you press **Auto**. |
-| **Old UNIGINE Animation** | **Adapt to Height** reduces branch and leaf motion below the **Reference Height** (15 m by default). |
+| **New UNIGINE Animation** | **Play Wind** measures **Object Height**. A manual value stays in effect until you press **Auto**. |
+| **Old UNIGINE Animation** | **Adapt to Height** reduces branch and leaf motion below the **Reference Height**. |
 
 - **Play Wind** and **Stop** affect the active tree. Stopping the last tree stops the timeline only if the add-on started it.
 - **Pin** keeps the Geometry Nodes modifier for keyframes and rendering. Otherwise, stopping playback removes the modifier and preserves your settings.
@@ -129,13 +145,13 @@ To update shading without changing RGB, select **A** alone, choose **Settings �
 
 | Mode | Leaf shading |
 | :--- | :--- |
-| **Crown Depth** (default) | Darkens leaves deeper inside the crown. |
+| **Crown Depth** | Darkens leaves deeper inside the crown. |
 | **Crown Center** | Darkens leaves towards the centre of the foliage bounds. Use **Crown Pivot Offset** to move the centre along the object’s local axes. The orange marker shows its position. Set all three offsets to zero to restore the automatic centre. |
 | **Baked AO** | Uses Cycles. This is the only mode that requires Cycles on foliage-only meshes. |
 | **From Red** | Uses the painted **R** channel, usually darkest at the leaf stem. |
 | **None** | Sets leaf alpha to 1. |
 
-**Leaf AO Black Point** sets the minimum leaf alpha (default **0.10**). White stays at 1. **AO Range** sets the bake distance as a fraction of tree height (default **0.26**). **Ground Gradient** darkens the base over the lowest **10%** of the tree by default.
+**Leaf AO Black Point** lightens the darkest leaves while keeping white unchanged. **AO Range** sets the bake distance as a fraction of tree height. **Ground Gradient** controls how far the shading extends above the ground.
 
 ### Shader references
 

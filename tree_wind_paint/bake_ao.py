@@ -634,7 +634,5 @@ def ground_gradient(md, height_share, zmin, height):
     """Per corner: GROUND_DARK at the foot of the tree up to 1 at height_share."""
     if height_share <= 0:
         return np.ones(md.nl)
-    z = md.co[md.loop_vert, 2]
-    t = np.clip((z - zmin) / max(height_share * height, 1e-6), 0.0, 1.0)
-    t = t * t * (3.0 - 2.0 * t)
+    t = analysis.ground_ramp(md.co[md.loop_vert, 2] - zmin, height_share * height)
     return GROUND_DARK + (1.0 - GROUND_DARK) * t
