@@ -24,8 +24,9 @@ from mathutils import Vector
 from mathutils.geometry import tessellate_polygon
 
 from . import analysis
-from .colors import isolated, read_elements
+from .colors import read_elements
 from .ops_autopaint import slot_roles
+from .ops_gradient import triangle_hit
 from .ops_uv import mesh_arrays, scope_corners, uv_target
 
 WIRE = (0.05, 0.5, 1.0, 0.9)
@@ -50,10 +51,10 @@ class _Data:
             raise ValueError("no colours")
         self.mesh = me.as_pointer()
         self.point_domain = attr.domain == 'POINT'
-        name = attr.name   # now: mesh_arrays rewrites the layers in Edit Mode
+        self.name = attr.name   # now: mesh_arrays rewrites the layers in Edit Mode
         with mesh_arrays(ob) as src:
             uv = analysis.read_uv(src)
-            layer = src.color_attributes.get(name)
+            layer = src.color_attributes.get(self.name)
             md = analysis.MeshData(src)
             if uv is None or layer is None or len(uv) != md.nl:
                 raise ValueError("no UVs")
@@ -85,18 +86,17 @@ class _Data:
         self._fill = self._wire = None
         self._opacity = None
 
-    def matches(self, ob, grey, channel, count):
-        return (self.mesh == ob.data.as_pointer() and self.grey == grey and self.channel == channel
-                and len(self.vals) == count)
+    def point_values(self):
+        mean = np.bincount(self.inv, weights=self.vals[self.elem], minlength=self.npts) / self.count
+        return np.clip(mean, 0.0, 1.0)
 
     def draw(self, opacity):
         if not len(self.tris):
             return
         smooth = gpu.shader.from_builtin('SMOOTH_COLOR')
         if self._fill is None or self._opacity != opacity:
-            v = np.bincount(self.inv, weights=self.vals[self.elem], minlength=self.npts) / self.count
             col = np.empty((self.npts, 4), np.float32)
-            col[:, :3] = np.clip(v, 0.0, 1.0)[:, None]
+            col[:, :3] = self.point_values()[:, None]
             col[:, 3] = opacity
             self._fill = batch_for_shader(smooth, 'TRIS', {"pos": self.points, "color": col},
                                           indices=self.tris)
@@ -161,16 +161,30 @@ def _unique_rows(rows, n):
     return rows[np.unique(key, return_index=True)[1]]
 
 
-def _current(context, ob, s):
+def sample_value(context, point):
+    """Sample the same triangles and shared UV values as the overlay, even if hidden."""
+    data = _current(context, context.active_object, context.scene.tree_wind, immediate=True)
+    if data is None:
+        return None
+    co = np.pad(data.points, ((0, 0), (0, 1)))
+    index, weights = triangle_hit(co, data.tris, (*point, 1.0), (0.0, 0.0, -1.0))
+    if index is None:
+        return None
+    return float(np.dot(weights, data.point_values()[data.tris[index]]))
+
+
+def _current(context, ob, s, *, immediate=False):
     me = ob.data
     # Object/paint mode scope follows the material role, including Auto by name.
     # A change on the Material datablock need not tag the Mesh for an update.
-    role_key = slot_roles(ob, for_uv=True) if ob.mode != 'EDIT' else None
+    role_key = slot_roles(ob, mixed=s.structure == 'REEDS') if ob.mode != 'EDIT' else None
+    # Picking can follow a layer switch before the depsgraph flags the mesh.
+    attr, grey, channel = uv_target(me, s)
     key = (ob.as_pointer(), me.as_pointer(), ob.mode, context.scene.tool_settings.use_uv_select_sync,
-           isolated(me) or s.gradient_channel, role_key)
+           me.uv_layers.active_index, attr.name if attr else None, grey, channel, role_key)
     if STATE["dirty"] or STATE["key"] != key:
         start = time.perf_counter()
-        if STATE["key"] == key and STATE["data"] is not None and start < STATE["until"]:
+        if not immediate and STATE["key"] == key and STATE["data"] is not None and start < STATE["until"]:
             if not STATE["timer"]:
                 STATE["timer"] = True
                 bpy.app.timers.register(_later, first_interval=STATE["until"] - start)
@@ -228,10 +242,12 @@ def _draw():
         data.draw(s.uv_preview_opacity)
 
 
-def push(ob, grey, channel, count, idx, values):
-    """A brush stroke changed these colour elements (of count in all)."""
+def push(stroke, idx, values):
+    """Keep the overlay current only for the stroke's actual colour layer."""
     data = STATE["data"]
-    if data is not None and not STATE["dirty"] and data.matches(ob, grey, channel, count):
+    if (data is not None and not STATE["dirty"] and data.mesh == stroke.ob.data.as_pointer()
+            and data.name == stroke.name and data.grey == stroke.grey and data.channel == stroke.channel
+            and len(data.vals) == len(stroke.orig)):
         data.vals[idx] = values
         data._fill = None
 

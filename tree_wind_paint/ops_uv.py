@@ -165,7 +165,7 @@ def scope_corners(context, ob, me, md, uv, scope, point, mode=None):
     visible = ~analysis.mesh_array(me.polygons, "hide", bool)
     fr = None
     if mode != 'EDIT' or scope == 'CARD':   # not for all the faces Edit Mode shows: a pass saved
-        roles, names = slot_roles(ob, for_uv=True)
+        roles, names = slot_roles(ob, mixed=context.scene.tree_wind.structure == 'REEDS')
         fr = analysis.face_roles(md, analysis.resolve_roles(md, roles, names))
     if mode == 'EDIT' and not context.scene.tool_settings.use_uv_select_sync:
         shown = md.poly_select & visible
@@ -238,6 +238,13 @@ def apply_uv_gradient(context, ob, start, end, mode, channel, power, v_from, v_t
 
 class UVTool:
     """Shared modal lifecycle for the UV brush and gradient."""
+
+    def _sample(self, context, point):
+        from . import uv_preview
+        value = uv_preview.sample_value(context, point)
+        if value is not None:
+            context.scene.tree_wind.brush_value = value
+            self._area.tag_redraw()
 
     @classmethod
     def poll(cls, context):
@@ -346,9 +353,14 @@ class TREEWIND_OT_uv_gradient(UVTool, bpy.types.Operator):
         if not dragging:
             # waiting: everything but a press in the editor goes on to Blender (keys, panel...)
             if event.type == 'LEFTMOUSE' and event.value in PRESSES and inside:
+                point = region.view2d.region_to_view(x, y)
+                if event.alt:
+                    self._sample(context, point)
                 self._take_settings(context)
                 self._status(context)
-                self._a = tuple(region.view2d.region_to_view(x, y))
+                if event.alt:
+                    return {'RUNNING_MODAL'}
+                self._a = tuple(point)
                 self._b = (x, y)
                 self._area.tag_redraw()
                 return {'RUNNING_MODAL'}

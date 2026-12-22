@@ -27,9 +27,11 @@ from bpy_extras import view3d_utils
 from gpu_extras.batch import batch_for_shader
 from mathutils import Vector, geometry
 from mathutils.bvhtree import BVHTree
+from mathutils.interpolate import poly_3d_calc
 
 from .analysis import mesh_array
 from .colors import TEMP_ATTR, object_mode, isolated, loop_verts, paint_grey, paint_mask
+from .ops_channel import _painting_poll
 from .props import brush_grey
 from .translations import iface_
 
@@ -192,6 +194,82 @@ def draw_guides(segs, strips):
 def _circle(center, radius):
     cx, cy = center
     return [(cx + radius * x, cy + radius * y) for x, y in UNIT_CIRCLE]
+
+
+def triangle_hit(co, triangles, origin, direction):
+    """Return the front triangle and interpolation weights at the cursor."""
+    if not len(triangles):
+        return None, None
+    bvh = BVHTree.FromPolygons(co.tolist(), triangles.tolist(), all_triangles=True)
+    hit, _, index, _ = bvh.ray_cast(origin, direction)
+    if hit is None:
+        return None, None
+    return index, poly_3d_calc([Vector(p) for p in co[triangles[index]]], hit)
+
+
+def sample_surface(ob, origin, direction):
+    """Read the working copy, including strokes that haven't been applied yet."""
+    me = ob.data
+    attr = me.color_attributes.get(TEMP_ATTR)
+    if attr is None or not len(me.polygons):
+        return None
+    # Blender caches the ray tree. Its face indices refer to the original
+    # mesh, so use them only when no modifier could have remapped faces.
+    face = -1
+    if ob.is_evaluated and not ob.modifiers:
+        found, _, _, face = ob.ray_cast(origin, direction)
+        if not found:
+            return None
+    tris = me.loop_triangles
+    if face >= 0 and not me.polygons[face].hide:
+        # Use Blender's own diagonals, including on concave polygons.
+        poly = me.polygons[face]
+        start = poly.loop_start - 2 * face  # each preceding n-gon has n-2 triangles
+        loops = np.array([tris[i].loops[:] for i in range(start, start + poly.loop_total - 2)])
+        co = np.array([me.vertices[v].co[:] for v in poly.vertices])
+        triangles = loops - poly.loop_start
+    else:
+        # A hidden front face must not block picks on the mesh behind it.
+        loops = mesh_array(tris, "loops", np.int32, 3)
+        hidden = mesh_array(me.polygons, "hide", bool)
+        if hidden.any():
+            loops = loops[~hidden[mesh_array(tris, "polygon_index", np.int32)]]
+        triangles = loop_verts(me)[loops]
+        co = mesh_array(me.vertices, "co", np.float32, 3)
+    index, weights = triangle_hit(co, triangles, origin, direction)
+    if index is None:
+        return None
+    indices = loops[index]
+    if attr.domain == 'POINT':
+        indices = [me.loops[int(i)].vertex_index for i in indices]
+    # Interpolate in the same scale as Apply and the brush sliders.
+    grey = [sum(attr.data[int(i)].color_srgb[:3]) / 3 for i in indices]
+    return float(np.dot(weights, grey))
+
+
+class TREEWIND_OT_sample_value(bpy.types.Operator):
+    bl_idname = "tree_wind.sample_value"
+    bl_label = "Sample Channel Value"
+    bl_description = "Use the channel value under the cursor as the brush value"
+    bl_options = {'INTERNAL'}
+
+    @classmethod
+    def poll(cls, context):
+        return context.region_data is not None and _painting_poll(context)
+
+    def invoke(self, context, event):
+        region, view = context.region, context.region_data
+        px = (event.mouse_region_x, event.mouse_region_y)
+        origin = view3d_utils.region_2d_to_origin_3d(region, view, px)
+        direction = view3d_utils.region_2d_to_vector_3d(region, view, px)
+        ob = context.active_object.evaluated_get(context.evaluated_depsgraph_get())
+        inv = ob.matrix_world.inverted_safe()
+        value = sample_surface(ob, inv @ origin, inv.to_3x3() @ direction)
+        if value is None:
+            return {'CANCELLED'}
+        context.scene.tree_wind.brush_value = value
+        context.area.tag_redraw()
+        return {'FINISHED'}
 
 
 class TREEWIND_OT_gradient(bpy.types.Operator):
@@ -371,7 +449,7 @@ class TREEWIND_OT_gradient(bpy.types.Operator):
             return {'CANCELLED'}
         if not dragging:
             # waiting: everything but a press in the viewport goes on to Blender (keys, panel...)
-            if event.type == 'LEFTMOUSE' and event.value in PRESSES and inside:
+            if event.type == 'LEFTMOUSE' and event.value in PRESSES and inside and not event.alt:
                 self._refresh(context.active_object)
                 self._a = self._b = (x, y)
                 self._a3 = self._project(self._a, self._center)
@@ -446,4 +524,4 @@ class TREEWIND_OT_gradient(bpy.types.Operator):
         return len(np.unique(lv[mask]))
 
 
-CLASSES = (TREEWIND_OT_gradient,)
+CLASSES = (TREEWIND_OT_sample_value, TREEWIND_OT_gradient)

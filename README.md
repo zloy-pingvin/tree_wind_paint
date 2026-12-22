@@ -39,17 +39,19 @@ Tree Wind Paint detects the trunk, branches and leaf cards in a mesh. It writes 
 
 In **Object Mode**, a single channel appears in greyscale.
 
-**Reset Settings** resets Auto Paint for the scene, switches the active object back to **Tree** and resets its crown pivot. Run **Auto Paint** to repaint.
+**Reset Settings** restores the scene’s Auto Paint settings, switches back to **Tree** and resets the active object’s crown pivot.
 
 ### Reeds
 
-Choose **Tree Structure → Reeds** and run **Auto Paint**. Each stem, leaf and seed head card needs its own mesh island. Use **Auto** for a shared material or **Bark** for a separate stem material.
+Choose **Tree Structure → Reeds** once per scene. Run **Auto Paint** on each mesh.
 
-Each stem, its leaves and its seed head share one wind phase (G). Check the groups with **Show Stems**. Bend (B) increases from the object origin to the tip of the tallest stem. Leaves and seed heads inherit B where they attach.
+Keep stems, leaves and seed heads on separate mesh islands. Use **Auto** for a shared material or **Bark** for stems.
 
-**Ground Gradient** controls how quickly flutter (R) increases and ground shading fades above the origin. It halves AO at and below the origin. Set it to **0** to disable the fade.
+- **R** increases from base to tip on each leaf and plume card. Stems, solid seed heads and leaves that dip below the object origin stay at zero.
+- **G** sets one wind phase per stem, including its leaves and seed head. Check the groups with **Show Stems**.
+- **B** increases from the object origin through the stem and solid seed head. Leaves and plume cards inherit **B** where they attach.
 
-Flutter increases from base to tip, even on drooping leaves. If any part dips below the origin (local Z < 0), the entire leaf stops fluttering regardless of **Ground Gradient**.
+**Ground Gradient** reduces flutter and darkens AO near the ground. Set it to **0** to disable the fade.
 
 ### Linked leaf cards
 
@@ -77,6 +79,7 @@ In **Manual Paint by Channel**, select a channel and set the two brush values. C
 
 Choose **Replace**, **Add** or **Multiply** to blend with existing values. Face and vertex masks restrict painting to the selection. Hidden elements stay unchanged.
 
+- **Alt + left-click** to set the brush value from the active channel.
 - **X** swaps the two values. **Ctrl + X** fills. **Esc** or right-click cancels the current gradient.
 - **Levels** adjusts or inverts values. **Randomize Parts** assigns each loose part a random value between the two brush values.
 - **Apply** writes the greyscale copy back to the channel. **Cancel** discards all edits to that copy, including changes made with Vertex Paint brushes or UV tools.
@@ -89,6 +92,7 @@ In **UV Editor → Sidebar → Tree Wind**, select a channel and choose **Linear
 
 - **Card Under Cursor** limits the stroke or gradient to the starting UV island and its copies within the same material. **All Faces** includes all faces shown in the UV Editor.
 - **Color Preview** shows the channel in greyscale. Lower the opacity to see the texture underneath.
+- **Alt + left-click** to sample a value. For identical UVs, the brush picks up the average shown in the preview.
 - **Brush** paints matching UV corners in one stroke. Use **[** and **]** to resize it and **Hardness** to adjust falloff. Each stroke is one undo step. Press **Esc** or right-click to finish.
 
 Painting **A** on overlapping cards gives them the same shading and can overwrite differences from a baked AO pass.

@@ -381,12 +381,12 @@ def _branches_edited(ob, value):
             value != ob.get(AUTO_BRANCHES, tree_animation.DEFAULTS[BRANCHES]))
 
 
-def _auto_branches(ob, mod, *, reset=False):
+def _auto_branches(ob, mod, scene, *, reset=False):
     current = get_input(mod, BRANCHES)
     if not reset and _branches_edited(ob, current):
         return
     base = tree_animation.DEFAULTS[BRANCHES]
-    target = 3.0 if ob.tree_wind_structure == 'REEDS' else base
+    target = 3.0 if scene.tree_wind.structure == 'REEDS' else base
     if current != target:
         set_input(ob, mod, BRANCHES, target)
     if target != ob.get(AUTO_BRANCHES, base):
@@ -537,16 +537,13 @@ def sync(playing, scene=None):
               and (_players is None or ob.session_uid in _players)
               and ob.mode == 'OBJECT' and isolated(ob.data) is None)
         if on and ob.is_editable and mod.node_group is not None:
+            # Source objects used by instances can belong to another scene.
+            owner = scene if scene.objects.get(ob.name) == ob else next(iter(ob.users_scene), scene)
             version = mod.node_group.get("twp_version")
             if isinstance(version, int) and version < GROUP_VERSION:
-                # Playback also enables source objects used by instances.
-                # For trees in another scene use that scene's distance units.
-                owner = scene
-                if scene.objects.get(ob.name) != ob:
-                    owner = next(iter(ob.users_scene), scene)
                 _upgrade_group(ob, mod, owner)
             if usable(mod):
-                _auto_branches(ob, mod)
+                _auto_branches(ob, mod, owner)
         if mod.show_viewport != on:
             mod.show_viewport = on
 
@@ -793,7 +790,7 @@ def _ensure_preview(context, operator):
         if attr is not None and get_input(mod, "Attribute") != attr.name:
             set_input(ob, mod, "Attribute", attr.name)
         mod.show_render = pinned(ob, mod)
-    _auto_branches(ob, mod)
+    _auto_branches(ob, mod, context.scene)
     if tree_mode(ob, mod) and not _auto_height(context, ob, mod):
         operator.report({'WARNING'}, iface_("Tree height is outside the Object Height range"))
     return mod
@@ -920,7 +917,7 @@ class TREEWIND_OT_reset_wind_preview(bpy.types.Operator):
                 continue
             if mod is not None:
                 if name == BRANCHES:
-                    _auto_branches(ob, mod, reset=True)
+                    _auto_branches(ob, mod, context.scene, reset=True)
                 else:
                     set_input(ob, mod, name, default)
             if stored is not None and name in stored:

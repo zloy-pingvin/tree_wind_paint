@@ -130,7 +130,7 @@ class _Stroke:
         if not len(idx):
             return
         val = self.orig[idx] + (self.target[idx] - self.orig[idx]) * self.weight[idx]
-        uv_preview.push(self.ob, self.grey, self.channel, len(self.orig), idx, val)
+        uv_preview.push(self, idx, val)
         # Keep other components in their native storage; converting the
         # complete FLOAT_COLOR buffer through sRGB would also edit them.
         stored = srgb_to_linear(val) if self.float_data and (self.grey or self.channel < 3) else val
@@ -238,8 +238,11 @@ class TREEWIND_OT_uv_brush(UVTool, bpy.types.Operator):
                 self._paint_to(context, (x, y))
                 return {'RUNNING_MODAL'}
             return {'PASS_THROUGH'}
-        if event.type == 'LEFTMOUSE' and event.value in PRESSES and inside:
+        if self._stroke is None and event.type == 'LEFTMOUSE' and event.value in PRESSES and inside:
             point = region.view2d.region_to_view(x, y)
+            if event.alt:
+                self._sample(context, point)
+                return {'RUNNING_MODAL'}
             try:
                 self._stroke = _Stroke(context, context.active_object, point, s.gradient_scope)
             except ValueError as ex:

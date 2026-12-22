@@ -79,7 +79,9 @@ def _vertex_brush(settings, *, color=False):
         return None
     if color:
         ups = getattr(vp, "unified_paint_settings", None) or ts.unified_paint_settings
-        if ups.use_unified_color or vp.brush is None:
+        # Newer Blender versions store the switch on each brush.
+        owner = vp.brush if hasattr(vp.brush, "use_unified_color") else ups
+        if vp.brush is None or owner.use_unified_color:
             return ups
     return vp.brush
 
@@ -108,7 +110,7 @@ def _set_blend(settings, value):
 
 
 def brush_grey(attr, settings=None):
-    """Brush colour as the grey it writes (brush colours are linear)."""
+    """Brush colour in the channel's sRGB scale."""
     if settings is None:
         settings = bpy.context.scene.tree_wind
     key = "pending_" + attr
@@ -117,9 +119,12 @@ def brush_grey(attr, settings=None):
     target = _vertex_brush(settings, color=True)
     if target is None:
         return 0.0
+    color = getattr(target, attr)
+    if target.bl_rna.properties[attr].subtype == 'COLOR_GAMMA':  # Blender 4.5
+        return sum(color) / 3.0
     # Match the exact sRGB curve used by color_srgb, including at mid-grey.
     total = 0.0
-    for c in getattr(target, attr):
+    for c in color:
         total += 12.92 * max(c, 0.0) if c <= 0.0031308 else 1.055 * c ** (1 / 2.4) - 0.055
     return min(total / 3.0, 1.0)
 
@@ -130,7 +135,9 @@ def set_brush_grey(settings, attr, value):
     if target is None:
         settings[key] = value
         return
-    setattr(target, attr, (float(srgb_to_linear(value)),) * 3)
+    if target.bl_rna.properties[attr].subtype == 'COLOR':
+        value = float(srgb_to_linear(value))
+    setattr(target, attr, (value,) * 3)
     settings.pop(key, None)
 
 
@@ -169,12 +176,11 @@ GRADIENT_SCOPE_ITEMS = (
 
 
 def _structure_float(key, *, default, reeds, **kwargs):
-    """Use the active object's default until the user sets a scene-wide value."""
+    """Follow the scene's structure until the user sets a value."""
     def get(self):
         if key in self:
             return self[key]
-        ob = getattr(bpy.context, "active_object", None)
-        return reeds if getattr(ob, "tree_wind_structure", None) == 'REEDS' else default
+        return reeds if self.structure == 'REEDS' else default
 
     def set_value(self, value):
         self[key] = value
@@ -183,6 +189,12 @@ def _structure_float(key, *, default, reeds, **kwargs):
 
 
 class TreeWindSettings(bpy.types.PropertyGroup):
+    structure: EnumProperty(
+        name="Structure", default='TREE', options=set(), update=_redraw_pivot,
+        description="Choose the Auto Paint mode for this scene",
+        items=(('TREE', "Tree", "Trees, shrubs and grass cards", 0),
+               ('REEDS', "Reeds", "Separate upright stems with leaves and seed heads. "
+                "Bend increases along local Z from the object origin to the tallest stem tip", 1)))
     # The channel toggles also pick what the viewport shows (colors.preview).
     paint_r: BoolProperty(name="R", default=True, update=_show_picked,
                           description="Write and show the red channel (leaf flutter)")
@@ -332,13 +344,31 @@ class TreeWindSettings(bpy.types.PropertyGroup):
 CLASSES = (TreeWindSettings,)
 
 
+def migrate_structure(*, saving=False):
+    # Older files store the Reeds enum (1) on individual objects. Never
+    # override an explicit scene choice, including Tree after Reset Settings.
+    for scene in bpy.data.scenes:
+        if not scene.is_editable or scene.tree_wind.is_property_set("structure"):
+            continue
+        for ob in scene.objects:
+            data = ob.bl_system_properties_get() if hasattr(ob, "bl_system_properties_get") else ob
+            if data is not None and data.get("tree_wind_structure") == 1:
+                # On load this is a legacy scene. At save time an old object
+                # may have just been appended to an untouched Tree scene.
+                scene.tree_wind.structure = 'TREE' if saving else 'REEDS'
+                break
+
+
+@persistent
+def _save_structure(*_args):
+    migrate_structure(saving=True)
+
+
 def register():
     bpy.types.Scene.tree_wind = PointerProperty(type=TreeWindSettings)
-    bpy.types.Object.tree_wind_structure = EnumProperty(
-        name="Structure", default='TREE',
-        items=(('TREE', "Tree", "Trees, shrubs and grass cards", 0),
-               ('REEDS', "Reeds", "Separate upright stems with leaves and seed heads. "
-                "Bend increases along local Z from the object origin to the tallest stem tip", 1)))
+    # Enabling the extension in an already open file uses a restricted context.
+    bpy.app.timers.register(migrate_structure)
+    bpy.app.handlers.save_pre.append(_save_structure)
     bpy.types.Object.tree_wind_crown_offset = FloatVectorProperty(
         name="Crown Pivot Offset", size=3, subtype='TRANSLATION', unit='LENGTH',
         default=(0, 0, 0), precision=3, update=_redraw_pivot,
@@ -351,8 +381,10 @@ def register():
 
 
 def unregister():
+    bpy.app.handlers.save_pre.remove(_save_structure)
     bpy.app.handlers.depsgraph_update_post.remove(_sync_brush)
     del bpy.types.Material.tree_wind_role
-    del bpy.types.Object.tree_wind_structure
+    if bpy.app.timers.is_registered(migrate_structure):
+        bpy.app.timers.unregister(migrate_structure)
     del bpy.types.Object.tree_wind_crown_offset
     del bpy.types.Scene.tree_wind

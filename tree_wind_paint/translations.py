@@ -33,6 +33,7 @@ ru_RU = {
     ("*", "Tree Structure"): "Структура дерева",
     ("*", "Tree"): "Дерево",
     ("*", "Reeds"): "Тростник",
+    ("*", "Choose the Auto Paint mode for this scene"): "Выберите режим автопокраски для этой сцены",
     ("*", "Trees, shrubs and grass cards"): "Деревья, кусты и карточки травы",
     ("*", "Separate upright stems with leaves and seed heads. "
           "Bend increases along local Z from the object origin to the tallest stem tip"):
@@ -311,7 +312,12 @@ ru_RU = {
         "Значение, которое кисть пишет в канал (X меняет его со вторым)",
     ("*", "Second Value"): "Второе значение",
     ("*", "The second brush value (X swaps the two)"): "Второе значение кисти (X меняет их местами)",
-    ("*", "X: swap · Ctrl+X: fill"): "X — поменять · Ctrl+X — залить",
+    ("*", "Alt+LMB:"): "Alt+ЛКМ:",
+    ("*", "X: swap"): "X: обмен",
+    ("*", "Ctrl+X: fill"): "Ctrl+X: залить",
+    (_OP, "Sample Channel Value"): "Взять значение канала",
+    ("*", "Use the channel value under the cursor as the brush value"):
+        "Взять значение канала под курсором для кисти",
     (_OP, "Cancel"): "Отмена",
     ("*", "Dead or leafless branches: no leaf hangs on them and they do not bend"):
         "Сухие ветки и ветки без листьев: листья на них не вешаются, и они не гнутся",
@@ -388,6 +394,7 @@ ru_RU = {
 
     # --- operators ----------------------------------------------------------
     (_OP, "Auto Paint"): "Автопокраска",
+    ("*", "Auto Paint {:s}"): "Автопокраска {:s}",
     ("*", "Paint wind colours from the tree's structure: B bends branches toward "
           "their tips, G gives each big branch its own time offset, R makes leaf "
           "tips flutter"):

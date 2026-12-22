@@ -306,9 +306,9 @@ class Tree:
     leaf_count = 0
     phase_group = None   # G index per chain (-1 on trunk) or representative card on foliage
     foliage_ramp = None  # per vertex, normalized height within a freestanding card
-    reed_height = None   # tallest stem above the object origin, shared by bend and ground AO
+    reed_height = None   # tallest stem above the origin for the ground fades in R and A
     reed_flutter_z = None  # highest point reached along each blade from its attachment
-    reed_bend = None     # local Z above the pivot, normalized to the tallest stalk
+    reed_bend = None     # height above the pivot, normalized including solid seed heads
     reed_contacts = ()   # blade vertices, stem polygon, interpolation weights
     leaf_base = None     # per leaf island: vertex nearest to the bark
     leaf_host = None     # per leaf island: bark vertex it hangs on
@@ -440,7 +440,7 @@ def analyze(md, face_role, fork_ratio=0.5, min_branch=0.01, fork_angle=math.radi
         tree.zmin = float(co[leaves, 2].min())
         tree.height = max(float(np.ptp(co[leaves, 2])), 1e-6)
         if reed_roles is not None:
-            _reeds(tree, md, leaves, reed_roles)
+            _reeds(tree, md, leaves, reed_roles, uv)
         else:
             tree.phase_group = _foliage_phase_groups(tree, md, leaves, phase_gap)
             tree.foliage_ramp = _foliage_ramp(tree, md, leaves)
@@ -817,7 +817,7 @@ def _foliage_phase_groups(tree, md, leaves, phase_gap):
 
 
 def _island_bounds(points, groups, count):
-    low = np.full((count, 3), np.inf)
+    low = np.full((count, points.shape[1]), np.inf)
     high = np.full_like(low, -np.inf)
     np.minimum.at(low, groups, points)
     np.maximum.at(high, groups, points)
@@ -839,7 +839,66 @@ def _foliage_ramp(tree, md, leaves):
     return ramp
 
 
-def _reeds(tree, md, leaves, roles):
+def _blade_ends(a, b, quad, island, parts, uv):
+    """Find the two ends of a ribbon even when a fold hides them in projection."""
+    # On a one-quad-wide strip only the two end edges have both vertices
+    # used by a single face. Single quads have four such edges.
+    uses = np.bincount(a, minlength=len(island))
+    terminal = (uses[a] == 1) & (uses[b] == 1) & quad
+    ends = {}
+    for u, v in zip(a[terminal], b[terminal]):
+        ends.setdefault(island[u], []).append([u, v])
+    ends = {i: pair for i, pair in ends.items()
+            if len(pair) == 2 and len(set(pair[0] + pair[1])) == 4 and uses[parts[i]].max() == 2}
+    if uv is None:
+        return ends
+
+    # Triangulated and wider strips can still have straight end rows in UV.
+    # Ignore seams and never assume which way the texture is oriented.
+    groups = island[a]
+    coords = np.empty((len(island), 2), dtype=uv.dtype)
+    coords[a] = uv
+    split = np.any(coords[a] != uv, axis=1)
+    low, high = _island_bounds(uv, groups, len(parts))
+    span = high - low
+    narrow = (span.min(axis=1) > 0) & (span.max(axis=1) > 2 * span.min(axis=1))
+    narrow[groups[split]] = False
+    for i in np.flatnonzero(narrow):
+        vs = parts[i]
+        if i in ends or len(vs) < 6:
+            continue
+        axis = span[i].argmax()
+        t = coords[vs, axis]
+        margin = 0.01 * span[i, axis]
+        first = vs[t <= low[i, axis] + margin]
+        last = vs[t >= high[i, axis] - margin]
+        if len(first) >= 2 and len(last) >= 2 and len(first) + len(last) < len(vs):
+            ends[i] = (first, last)
+    return ends
+
+
+def _plume_cards(md, a, b, island, span):
+    """Distinguish open leaf cards from solid heads and their narrow open caps."""
+    # Only edges used once form the outline. Interior diagonals and winding
+    # must not change the result when a card is subdivided or triangulated.
+    keys = np.minimum(a, b) * md.nv + np.maximum(a, b)
+    _, first, count = np.unique(keys, return_index=True, return_counts=True)
+    rim = first[count == 1]
+    a, b = a[rim], b[rim]
+    # A card has one continuous outline reaching the far end and back.
+    # Adding both rims of a hollow stalk would make it look like a card.
+    roots = components(md.nv, a, b)[a]
+    length = np.linalg.norm(md.co[a] - md.co[b], axis=1)
+    perimeter = np.bincount(roots, weights=length)
+    outline = np.flatnonzero(perimeter)
+    owners = island[outline]
+    cards = np.zeros(len(span), bool)
+    long_enough = perimeter[outline] >= 2 * np.linalg.norm(span[owners], axis=1)
+    cards[owners[long_enough]] = True
+    return cards
+
+
+def _reeds(tree, md, leaves, roles, uv):
     """Loose upright stalks, blades and multi-card seed heads. No UV layout required."""
     co = md.co
     island = tree.leaf_island
@@ -861,11 +920,10 @@ def _reeds(tree, md, leaves, roles):
     red = tree.foliage_ramp = np.zeros(md.nv)
     bend = tree.reed_bend = np.zeros(md.nv)
     flutter_z = tree.reed_flutter_z = co[:, 2].copy()
-    blades = np.zeros(md.nv, bool)
+    blades = np.zeros(tree.leaf_count, bool)
     roots = np.zeros(md.nv, bool)
-    # Short stems must not reach full bend near the ground. Exclude plumes
-    # and leaf tips from the reference height for the entire clump.
-    tallest = tree.reed_height = max(0.0, high[stem, 2].max())
+    # Ground fades depend on stems alone, regardless of what grows at their tips.
+    tree.reed_height = max(0.0, high[stem, 2].max())
     tree.reed_contacts = []
     tips = np.zeros_like(low)
     unique = {}
@@ -877,72 +935,101 @@ def _reeds(tree, md, leaves, roles):
         key = xyz[np.lexsort(xyz.T)].tobytes()
         phase[i] = unique.setdefault(key, len(unique))
         top = high[i, 2]
-        if tallest > 0:
-            bend[vs] = np.maximum(xyz[:, 2], 0) / tallest
+        bend[vs] = np.maximum(xyz[:, 2], 0)
         tips[i] = xyz[xyz[:, 2] >= top - span[i, 2] * 0.01].mean(axis=0)
 
     tip_tree = _kdtree(tips, stalks)
-    heads = {}
+    foliage = (roles != SKIP) & ~stem[faces]
+    loops = np.flatnonzero(foliage[md.loop_poly])
+    a, b = md.loop_vert[loops], md.loop_vert[md.loop_next[loops]]
+    quad = md.poly_total[md.loop_poly[loops]] == 4
+    ends = _blade_ends(a, b, quad, island, parts, uv[loops] if uv is not None else None)
+    cards = _plume_cards(md, a, b, island, span)
+    solid_bases = {}
+
     for i in np.flatnonzero(~stem):
         vs = parts[i]
         xyz = co[vs]
         center = xyz.mean(axis=0)
-        _, k, _ = tip_tree.find(center)
-        # A plume can consist of dozens of crossed cards. Give it one ramp.
-        if low[i, 2] >= 0 and np.linalg.norm(xyz - tips[k], axis=1).max() <= span[k, 2] / 8:
+        _, k, gap = tip_tree.find(center)
+        # A separate, compact cap above the stem can protrude past the head
+        # radius. Keep it with the head without widening the search below.
+        radius = span[k, 2] / 8
+        at_tip = low[i, 2] >= 0 and gap <= radius and (
+            np.linalg.norm(xyz - tips[k], axis=1).max() <= radius or
+            (low[i, 2] >= high[k, 2] and np.linalg.norm(span[i]) <= radius))
+        if at_tip:
             phase[i] = phase[k]
-            heads.setdefault(k, []).append(vs)
-            continue
+            if not cards[i]:
+                # Solid heads and their caps continue the stalk's height gradient.
+                bend[vs] = xyz[:, 2]
+                margin = span[i, 2] * 0.1
+                solid_bases[i] = xyz[xyz[:, 2] <= low[i, 2] + margin].mean(axis=0)
+                tips[i] = xyz[xyz[:, 2] >= high[i, 2] - margin].mean(axis=0)
+                continue
+            bend[vs] = bend[parts[k]].max()
 
-        # Use the long axis only to locate the attachment. Its projection
-        # can run backwards on a curved blade, so it cannot drive flutter.
-        centered = xyz - center
-        axis = np.linalg.svd(centered, full_matrices=False)[2][0]
-        t = centered @ axis
-        t -= t.min()
-        length = t.max()
-        if length:
-            t /= length
-        end = 0.09
-        ends = (xyz[t <= end], xyz[t >= 1 - end] if length else xyz)
-        hits = [surface.find_nearest(edge.mean(axis=0)) for edge in ends]
-        reverse = hits[1][3] < hits[0][3]
-        point, _, face, _ = hits[reverse]
-        if reverse:
-            t = 1 - t
-        poly = polys[face]
-        phase[i] = phase[island[poly[0]]]
-        weights = poly_3d_calc([Vector(co[v]) for v in poly], point)
-        tree.reed_contacts.append((vs, poly, weights))
-        blades[vs] = True
-        roots[vs] = t <= end
-        flutter_z[vs] = np.maximum(xyz[:, 2], point.z)
+        edges = ends.get(i)
+        if edges is None:
+            # Single cards and irregular blades have no unique pair of end edges.
+            centered = xyz - center
+            axis = np.linalg.svd(centered, full_matrices=False)[2][0]
+            t = centered @ axis
+            margin = 0.09 * np.ptp(t)
+            edges = (vs[t <= t.min() + margin], vs[t >= t.max() - margin])
+        centers = [co[edge].mean(axis=0) for edge in edges]
+        if at_tip:
+            # Each card in the plume flutters from its own base to its tip.
+            base = np.argmin(np.linalg.norm(centers - tips[k], axis=1))
+            height = tips[k, 2]
+        else:
+            hits = [surface.find_nearest(c) for c in centers]
+            base = int(hits[1][3] < hits[0][3])
+            point, _, face, _ = hits[base]
+            poly = polys[face]
+            phase[i] = phase[island[poly[0]]]
+            weights = poly_3d_calc([Vector(co[v]) for v in poly], point)
+            tree.reed_contacts.append((vs, poly, weights))
+            height = point.z
+        blades[i] = True
+        roots[edges[base]] = True
+        flutter_z[vs] = np.maximum(xyz[:, 2], height)
 
-    if tree.reed_contacts:
+    # A detached spike can be closer to a neighbouring stalk than its own.
+    # Follow solid joints from bottom to top, leaving separate stalks independent.
+    if len(solid_bases) > 1:
+        heads = _kdtree(tips, np.array(list(solid_bases)))
+        for i in sorted(solid_bases, key=lambda j: high[j, 2]):
+            base = solid_bases[i]
+            _, parent, gap = heads.find(base)
+            if (high[parent, 2] < high[i, 2] and gap <= span[i, 2] * 0.1
+                    and gap < tip_tree.find(base)[2]):
+                phase[i] = phase[parent]
+
+    # Normalize once so the tallest solid tip still has room to bend.
+    tallest = bend.max()
+    if tallest > 0:
+        bend /= tallest
+
+    if blades.any():
         # All blades are disconnected, so one multi-source pass measures
         # travel along the mesh from each blade's own base edge.
-        loops = blades[md.loop_vert] & (roles[md.loop_poly] != SKIP)
-        a = md.loop_vert[loops]
-        b = md.loop_vert[md.loop_next[loops]]
+        mask = blades[island[a]]
+        a, b = a[mask], b[mask]
         edges = _csr(md.nv, a, b, np.linalg.norm(co[a] - co[b], axis=1))
         distance = _dijkstra(*edges, np.flatnonzero(roots), md.nv)
-        for vs, _, _ in tree.reed_contacts:
+        for i in np.flatnonzero(blades):
             # A blade dipping below the pivot keeps its stem's G and B,
             # but its entire flutter ramp stays at zero, even with no fade.
-            if low[island[vs[0]], 2] < 0:
+            if low[i, 2] < 0:
                 continue
+            vs = parts[i]
             length = distance[vs].max()
             if length > 0:
                 red[vs] = distance[vs] / length
             # At equal distances take the higher side of the blade first.
             path = vs[np.lexsort((-flutter_z[vs], distance[vs]))]
             flutter_z[path] = np.maximum.accumulate(flutter_z[path])
-
-    for k, cards in heads.items():
-        vs = np.concatenate(cards)
-        distance = np.linalg.norm(co[vs] - tips[k], axis=1)
-        red[vs] = (distance - distance.min()) / max(np.ptp(distance), 1e-12)
-        bend[vs] = bend[parts[k]].max()
 
 
 def _card_joints(tree, md, face_role, leaves, base, card_gap, uv):

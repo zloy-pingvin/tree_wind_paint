@@ -17,11 +17,10 @@ from .translations import iface_
 _cache = {}
 
 
-def slot_roles(ob, *, for_uv=False):
+def slot_roles(ob, *, mixed=False):
     roles, names = [], []
     # A reed atlas can contain both stems and blades. Its name and face
     # counts cannot decide which UVs are paintable. Keep explicit overrides.
-    mixed = for_uv and ob.tree_wind_structure == 'REEDS'
     for slot in ob.material_slots:
         mat = slot.material
         role = mat.tree_wind_role if mat else 'AUTO'
@@ -34,10 +33,11 @@ def slot_roles(ob, *, for_uv=False):
 
 def tree_for(ob, md, settings):
     roles, names = slot_roles(ob)
-    reeds = ob.tree_wind_structure == 'REEDS'
+    reeds = settings.structure == 'REEDS'
     uv = reed_roles = None
     params = {}
     if reeds:
+        uv = analysis.read_uv(ob.data)
         # A single material can cover every part. Only explicit roles override shape.
         resolved = [analysis.ROLE_IDS.get(r, -1) for r in roles] or [-1]
         reed_roles = analysis.face_roles(md, resolved)
@@ -103,14 +103,13 @@ class TREEWIND_OT_reset_settings(bpy.types.Operator):
         settings = context.scene.tree_wind
         for name in ("flutter_power", "ground_height", "leaf_ao_black"):
             settings.pop(name, None)
-        for name in ("card_gap", "group_seed", "phase_gap", "bend_power", "rigid_leafless",
+        for name in ("structure", "card_gap", "group_seed", "phase_gap", "bend_power", "rigid_leafless",
                      "ao_distance", "leaf_ao",
                      "fork_ratio", "fork_angle", "min_branch"):
             setattr(settings, name, settings.bl_rna.properties[name].default)
         ob = context.active_object
         if ob and ob.type == 'MESH' and ob.is_editable:
             ob.property_unset("tree_wind_crown_offset")
-            ob.property_unset("tree_wind_structure")
         return {'FINISHED'}
 
 

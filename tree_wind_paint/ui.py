@@ -92,7 +92,8 @@ def crown_pivot_points(context):
     ob = _mesh(context)
     if ob is None:
         return None
-    _, center = _mesh_info(ob.data, slot_roles(ob), ob.data.is_editmode, ob.tree_wind_structure == 'REEDS', True)
+    reeds = context.scene.tree_wind.structure == 'REEDS'
+    _, center = _mesh_info(ob.data, slot_roles(ob), ob.data.is_editmode, reeds, True)
     if center is None:
         return None
     return ob.matrix_world @ center, ob.matrix_world @ (center + Vector(ob.tree_wind_crown_offset))
@@ -160,11 +161,19 @@ def brush_controls(layout, s):
     row = layout.row(align=True)
     row.prop(s, "brush_value", text="")
     row.operator("tree_wind.swap_values", text="", icon='ARROW_LEFTRIGHT')
-    row.prop(s, "brush_value_2", text="")
+    secondary = row.row(align=True)
+    secondary.active = False  # Dim the second value but keep it editable.
+    secondary.prop(s, "brush_value_2", text="")
     layout.row().prop(s, "gradient_blend", expand=True)
-    hint = layout.row()
+    hint = layout.row(align=True)
+    hint.alignment = 'LEFT'
     hint.active = False
-    hint.label(text="X: swap · Ctrl+X: fill")
+    hint.label(text="Alt+LMB:")
+    hint.label(text="", icon='EYEDROPPER')
+    hint.separator(factor=0.5)
+    hint.label(text="X: swap")
+    hint.separator(factor=0.5)
+    hint.label(text="Ctrl+X: fill")
 
 
 def uv_copy_controls(layout, settings, iso):
@@ -219,7 +228,7 @@ class TREEWIND_PT_main(bpy.types.Panel):
             split.prop(mat, "tree_wind_role", text="")
             if mat.tree_wind_role == 'AUTO':
                 # what Auto picked, under the drop-down so it is not cut off
-                guess = None if ob.tree_wind_structure == 'REEDS' else analysis.guess_role_by_name(mat.name)
+                guess = None if s.structure == 'REEDS' else analysis.guess_role_by_name(mat.name)
                 hint = box.split(factor=0.5)
                 hint.label(text="")
                 hint.active = False
@@ -231,13 +240,14 @@ class TREEWIND_PT_main(bpy.types.Panel):
         col.label(text=iface_("Attribute: ") + (attr.name if attr else iface_("WindColor (new)")),
                   icon='GROUP_VCOL', translate=False)
         # a click shows that channel alone, Shift+click adds it, All turns every one on
+        channels = "".join(s.channels()) + ("A" if s.paint_a else "")
         row = col.grid_flow(row_major=True, columns=5, even_columns=True, align=True)
-        for ch, name in zip("RGBA", ("paint_r", "paint_g", "paint_b", "paint_a")):
+        for ch in "RGBA":
             op = row.operator("tree_wind.pick_channels", text="", icon=ICON[ch],
-                              depress=getattr(s, name))
+                              depress=ch in channels)
             op.channel = ch
         row.operator("tree_wind.pick_channels", text="All",
-                     depress=s.paint_r and s.paint_g and s.paint_b and s.paint_a).channel = 'ALL'
+                     depress=channels == "RGBA").channel = 'ALL'
         if ob.mode != 'OBJECT':
             # the preview writes mesh data, which only object mode allows safely
             note = col.row()
@@ -249,10 +259,12 @@ class TREEWIND_PT_main(bpy.types.Panel):
             note.label(text="Preview: turn on RGB for export", icon='INFO')
         big = col.row()
         big.scale_y = 1.4
-        big.operator("tree_wind.auto_paint", icon='BRUSH_DATA')
+        big.enabled = bool(channels)
+        label = iface_("Auto Paint {:s}").format(channels) if channels else iface_("No channels selected")
+        big.operator("tree_wind.auto_paint", text=label, icon='BRUSH_DATA', translate=False)
         row = col.row(align=True)
         row.operator("tree_wind.show_wind", icon='OUTLINER_OB_FORCE_FIELD')
-        label = "Show Stems" if ob.tree_wind_structure == 'REEDS' else "Show Branches"
+        label = "Show Stems" if s.structure == 'REEDS' else "Show Branches"
         row.operator("tree_wind.show_structure", text=label, icon='OUTLINER_OB_EMPTY')
 
 
@@ -274,7 +286,7 @@ class TREEWIND_PT_settings(bpy.types.Panel):
         s = context.scene.tree_wind
         col = self.layout.column(align=True)
         ob = context.active_object
-        reeds = ob.tree_wind_structure == 'REEDS'
+        reeds = s.structure == 'REEDS'
         link, _ = _mesh_info(ob.data, slot_roles(ob), ob.data.is_editmode, reeds, s.leaf_ao == 'CROWN_CENTER')
         channel_prop(col, s, "flutter_power", 'R')
         if link == "card_gap":
@@ -311,9 +323,8 @@ class TREEWIND_PT_structure(bpy.types.Panel):
     def draw(self, context):
         s = context.scene.tree_wind
         col = self.layout.column()
-        ob = context.active_object
-        col.row(align=True).prop(ob, "tree_wind_structure", expand=True)
-        if ob.tree_wind_structure == 'REEDS':
+        col.row(align=True).prop(s, "structure", expand=True)
+        if s.structure == 'REEDS':
             col.label(text="B starts at the object origin", icon='OBJECT_ORIGIN')
             return
         col.use_property_split = True

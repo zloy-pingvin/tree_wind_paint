@@ -33,6 +33,8 @@ def _register_keymaps():
     km = kc.keymaps.new(name="UV Editor", space_type='EMPTY')
     _keymaps.append((km, km.keymap_items.new("tree_wind.swap_values", 'X', 'PRESS')))
     _keymaps.append((km, km.keymap_items.new("tree_wind.uv_fill", 'X', 'PRESS', ctrl=True)))
+    km = kc.keymaps.new(name="Vertex Paint", space_type='EMPTY')
+    _keymaps.append((km, km.keymap_items.new("tree_wind.sample_value", 'LEFTMOUSE', 'PRESS', alt=True)))
 
 
 @persistent
@@ -42,6 +44,7 @@ def _on_load(*_args):
     ops_gradient.stop_all()
     ops_uv.stop_all()
     ui.reset_mesh_cache()
+    props.migrate_structure()
 
 
 def register():
